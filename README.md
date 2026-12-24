@@ -9,8 +9,8 @@ A custom Home Assistant integration that imports gas usage data from Southern Ca
 
 ## Features
 
-- **Two setup methods:** Automatic login with socalgas.com credentials, or manual Green Button ZIP upload
-- Automatic data fetching with configurable refresh interval (credentials mode)
+- **Three setup methods:** Automatic login with socalgas.com credentials, a cookie from a logged-in browser, or manual Green Button ZIP upload
+- Automatic data fetching with configurable refresh interval (credentials or cookie mode)
 - Configurable historical data import (up to 2 years)
 - On-demand re-download of specific date ranges
 - Automatic integration with Home Assistant's Energy Dashboard
@@ -56,7 +56,7 @@ Just click the following button to start the configuration automatically:
 
 #### Setup options
 
-When adding the integration, you'll see two setup methods:
+When adding the integration, you'll see three setup methods:
 
 **Log in with socalgas.com credentials (Automated)**
 
@@ -67,6 +67,19 @@ When adding the integration, you'll see two setup methods:
 3. Name your account (defaults to last 4 digits of account number)
 4. Choose how many days of historical data to import (default: 365)
 5. The integration will automatically fetch data daily
+
+**Use a cookie from a logged-in browser (Automated)**
+
+This needs no Browserless Chrome, but SoCal Gas decides how long the session lasts. When it expires, Home Assistant asks you for a new cookie.
+
+1. Log in at [myaccount.socalgas.com](https://myaccount.socalgas.com) in a desktop browser
+2. Press F12, open the **Network** tab and reload the page
+3. Select a request to `myaccount.socalgas.com` and copy the whole **Cookie** value under Request Headers
+4. Close the browser tab without logging out, because logging out ends the session
+5. Choose **Use a cookie from a logged-in browser** and paste the value
+6. Name your account and choose how many days of historical data to import
+
+> **Security:** The cookie gives access to your SoCal Gas account, just like a password. Don't share it.
 
 **Upload Green Button Data (Manual, works everywhere)**
 
@@ -126,7 +139,7 @@ After initial setup, you can configure the integration by going to **Settings** 
 
 ### Re-download a Date Range
 
-*(Credentials mode only)* Re-download data for a specific date range from socalgas.com. Useful if data was missing or you want to refresh a particular period. The start date can go back up to 730 days (2 years).
+*(Credentials or cookie mode)* Re-download data for a specific date range from socalgas.com. Useful if data was missing or you want to refresh a particular period. The start date can go back up to 730 days (2 years).
 
 1. Click **Configure** on the integration
 2. Choose **Re-download a date range**
@@ -145,7 +158,7 @@ If you set up the integration by file upload, nothing updates on its own: repeat
 
 ### Change Settings
 
-Configure the automatic refresh interval (credentials mode). The default is 24 hours. You can set it anywhere from 12 to 168 hours (1 week). Every refresh is a full login, and SoCal Gas publishes new data about once a day.
+Configure the automatic refresh interval (credentials or cookie mode). The default is 24 hours. You can set it anywhere from 12 to 168 hours (1 week). Every refresh is a full login, and SoCal Gas publishes new data about once a day.
 
 1. Click **Configure** on the integration
 2. Choose **Change settings**
@@ -153,25 +166,25 @@ Configure the automatic refresh interval (credentials mode). The default is 24 h
 
 ### How Automatic Updates Work
 
-When set up with credentials, the integration automatically downloads new data on a recurring schedule (default: every 24 hours). Restarting Home Assistant does not trigger an extra download.
+When set up with credentials or a cookie, the integration automatically downloads new data on a recurring schedule (default: every 24 hours). Restarting Home Assistant does not trigger an extra download.
 
 - **Initial setup**: downloads your full historical data based on the lookback period you chose
 - **Subsequent refreshes**: queries the HA recorder for the latest imported data point and fetches from there (with a 20-day overlap, because SoCal Gas fills in costs late), up to a maximum of 730 days. If HA was offline for a while, the next refresh automatically catches up.
 - **Data is downloaded in 30-day chunks** due to SoCal Gas API limits, with a 5-second pause between chunks to avoid rate limiting. All chunks are downloaded first, then deduplicated by hour and imported as a single batch to ensure consistent cumulative sums.
 - **Duplicate data is overwritten**, not duplicated — re-importing the same date range is safe
 
-All downloads happen in the background and never delay Home Assistant's startup. You can monitor progress via the **Notifications** panel (bell icon in the sidebar), which also reports a failed first import or re-download. If SoCal Gas rejects your password, Home Assistant asks for a new one and stops retrying. Import and re-download operations use separate notifications so they don't overwrite each other. All progress is also logged to the Home Assistant log at INFO level.
+All downloads happen in the background and never delay Home Assistant's startup. You can monitor progress via the **Notifications** panel (bell icon in the sidebar), which also reports a failed first import or re-download. If SoCal Gas rejects your password, Home Assistant asks for a new one and stops retrying. The same happens when a browser session expires. Import and re-download operations use separate notifications so they don't overwrite each other. All progress is also logged to the Home Assistant log at INFO level.
 
 Only one download operation runs at a time — if you trigger a re-download while an automatic refresh is in progress, it will wait for the refresh to complete first.
 
 ## Compatibility
 
-| Install Method | Credentials (auto) | File Upload (manual) |
-|---|---|---|
-| HA Container (Docker) | Yes (with Browserless service) | Yes |
-| HA OS | Yes (with Browserless add-on) | Yes |
-| HA Supervised | Yes (with Browserless add-on) | Yes |
-| HA Core | Yes (with external Browserless) | Yes |
+| Install Method | Credentials (auto) | Cookie (auto) | File Upload (manual) |
+|---|---|---|---|
+| HA Container (Docker) | Yes (with Browserless service) | Yes | Yes |
+| HA OS | Yes (with Browserless add-on) | Yes | Yes |
+| HA Supervised | Yes (with Browserless add-on) | Yes | Yes |
+| HA Core | Yes (with external Browserless) | Yes | Yes |
 
 ## Development
 

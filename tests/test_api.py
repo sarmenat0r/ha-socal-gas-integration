@@ -1,16 +1,21 @@
 """Tests for the SoCal Gas API client."""
 import asyncio
 from datetime import datetime
-from unittest.mock import MagicMock
+from http.cookies import SimpleCookie
+from unittest.mock import MagicMock, patch
 
 import pytest
+from yarl import URL
 
 
 from custom_components.socalgas.api import (  # noqa: E402
+    ACCOUNT_LIST_URL,
+    TOKEN_HANDOFF_URL,
     AccountInfo,
     SoCalGasAPI,
     SoCalGasAuthError,
     SoCalGasConnectionError,
+    SoCalGasSessionExpired,
 )
 
 
@@ -115,6 +120,7 @@ class FakeResponse:
     def __init__(self, status, body):
         self.status = status
         self._body = body
+        self.cookies = SimpleCookie()
 
     async def __aenter__(self):
         return self
@@ -167,3 +173,100 @@ def test_personal_details_stay_out_of_logs_and_errors(caplog, call, status, body
     assert shown
     for secret in PRIVATE.values():
         assert secret not in shown
+
+
+@pytest.mark.parametrize(
+    ("header", "status", "issued", "expected"),
+    [
+        ("Cookie: sid=a/b+c==; WTS_SSO=old", 200, "new/+==", "new/+=="),
+        ("sid=a/b+c==; WTS_SSO=old;", 200, None, "old"),
+        ("sid=a/b+c==", 401, None, SoCalGasSessionExpired),
+        ("sid=a/b+c==", 200, None, SoCalGasSessionExpired),
+        ("sid=a/b+c==", 429, None, SoCalGasConnectionError),
+        ("sid=a/b+c==", 500, None, SoCalGasConnectionError),
+        ("nothing useful", 200, None, SoCalGasAuthError),
+    ],
+)
+def test_cookie_login_hands_over_the_token(header, status, issued, expected):
+    """Browser cookies are exchanged for a token, which is activated before use."""
+    calls = []
+
+    async def run():
+        api = SoCalGasAPI("", "")
+        session = await api._ensure_session()
+
+        def request(url, *, headers, **kwargs):
+            calls.append((url.rsplit("/", 1)[-1], headers.get("AccessToken")))
+            if url == TOKEN_HANDOFF_URL:
+                sent = session.cookie_jar.filter_cookies(URL(url))
+                assert {k: c.value for k, c in sent.items()} == {"sid": "a/b+c=="}
+                assert sent["sid"].coded_value == "a/b+c=="
+                if issued:
+                    session.cookie_jar.update_cookies({"WTS_SSO": issued}, URL(url))
+                return FakeResponse(status, None)
+            if url == ACCOUNT_LIST_URL:
+                return FakeResponse(200, [{"Id": "1408090780"}])
+            return FakeResponse(200, {"GnnMeterMap": [{"MeterNumber": "1"}]})
+
+        try:
+            with (
+                patch.object(session, "post", request),
+                patch.object(session, "get", request),
+            ):
+                return await api.authenticate_with_cookies(header)
+        finally:
+            await api.close()
+
+    if not isinstance(expected, str):
+        with pytest.raises(expected):
+            asyncio.run(run())
+        return
+    assert asyncio.run(run()).account_number == "1408090780"
+    assert calls == [
+        ("initialize-ways-to-save", None),
+        ("list", expected),
+        ("verify", expected),
+        ("gnnmapping", expected),
+    ]
+
+
+def test_cookie_header_skips_unusable_parts():
+    """One cookie aiohttp can't store doesn't lose the others."""
+
+    async def run():
+        api = SoCalGasAPI("", "")
+        session = await api._ensure_session()
+        try:
+            return api.import_cookie_header(session, "a=1; bad[x]=2; flag; b=3")
+        finally:
+            await api.close()
+
+    assert asyncio.run(run()) == 2
+
+
+def test_updated_cookies_are_kept_for_the_next_login():
+    """The site's new value wins even when it is set for all of socalgas.com."""
+
+    async def run():
+        api = SoCalGasAPI(cookie="sid=old; other=1; WTS_SSO=stale")
+        session = await api._ensure_session()
+        api.import_cookie_header(session, api.cookie)
+        response = FakeResponse(200, None)
+        response.cookies = SimpleCookie(
+            "WTS_SSO=token; Path=/; sid=new/+==; Domain=socalgas.com; Path=/"
+        )
+
+        def post(url, **kwargs):
+            # aiohttp does this with the cookies of every response
+            session.cookie_jar.update_cookies(response.cookies, URL(url))
+            return response
+
+        try:
+            with patch.object(session, "post", post):
+                return await api._get_access_token(session), api.cookie
+        finally:
+            await api.close()
+
+    token, cookie = asyncio.run(run())
+    assert token == "token"
+    assert set(cookie.split("; ")) == {"sid=new/+==", "other=1"}

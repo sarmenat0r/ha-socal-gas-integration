@@ -10,10 +10,11 @@ Home Assistant custom integration for SoCal Gas (Southern California Gas Company
 
 ## Architecture
 
-### Two Setup Paths
+### Three Setup Paths
 
 1. **Credentials (automated):** User provides socalgas.com login → Browserless Chrome handles browser login → captures AccessToken → downloads Green Button data daily via SmartCMobile API
-2. **File Upload (manual):** User uploads a Green Button ZIP downloaded from socalgas.com → parsed and imported immediately
+2. **Browser cookie (automated):** User pastes the Cookie header of a logged-in browser → exchanged for an AccessToken over plain HTTP, no Browserless → same daily downloads
+3. **File Upload (manual):** User uploads a Green Button ZIP downloaded from socalgas.com → parsed and imported immediately
 
 ### Authentication Flow (Credentials Path)
 
@@ -24,6 +25,8 @@ SoCalGasAPI.authenticate()
   → Get GNN mapping (meter number, GNN ID)
   → Download Green Button ZIPs over plain HTTP with the AccessToken
 ```
+
+With a cookie, `authenticate()` skips Browserless: `initialize-ways-to-save` issues the AccessToken as the `WTS_SSO` cookie, and `module/verify` activates it (usage calls answer code 701 otherwise). The coordinator saves the cookies the site updates after each login. `SoCalGasSessionExpired` is what triggers reauth here.
 
 `browser.py` returns `error_type` "auth", "interstitial" or "connection". The coordinator recognises a rejected password by the script's message text (`LOGIN_REJECTED`); a test keeps the two in step.
 
@@ -45,14 +48,14 @@ Green Button ZIP → parse XML → GreenButtonReading[] → async_merge_and_impo
 
 | File | Purpose |
 |------|---------|
-| `config_flow.py` | Setup wizard — menu (credentials/upload), account naming, lookback config |
+| `config_flow.py` | Setup wizard — menu (credentials/cookie/upload), account naming, lookback config |
 | `api.py` | SoCal Gas API client — login, SSO, GNN mapping, Green Button download |
 | `browser.py` | Browserless Chrome login script and HTTP client |
 | `coordinator.py` | DataUpdateCoordinator — daily fetches, chunked historical import |
 | `statistics.py` | Converts readings to HA statistics format (ft³ + USD) |
 | `green_button_parser.py` | Parses Green Button ESPI XML |
 | `const.py` | Constants and config keys |
-| `__init__.py` | Entry setup — creates coordinator if credentials exist |
+| `__init__.py` | Entry setup — creates coordinator if the entry can log in (`updates_automatically()`) |
 
 ## API Endpoints Used
 
@@ -60,6 +63,8 @@ Beyond the pages the browser visits:
 
 | Endpoint | Base | Auth | Purpose |
 |----------|------|------|---------|
+| `/api/v1/web-user/authentication/initialize-ways-to-save` | myaccount.socalgas.com | Browser cookies | Issues AccessToken |
+| `/connectorsso/api/module/verify` | socal.smartcmobile.com | AccessToken | Activates a new AccessToken |
 | `/connectorsso/api/account/list` | socal.smartcmobile.com | AccessToken | Account list |
 | `/connectorsso/api/usage/gnnmapping` | socal.smartcmobile.com | AccessToken | Meter mapping |
 | `/greenbuttonservices/api/greenbutton/zipfile` | socal.smartcmobile.com | AccessToken | Usage data |
@@ -76,7 +81,7 @@ Beyond the pages the browser visits:
 
 5. **The options flow uses `OptionsFlowWithReload`; don't add an update listener.** A listener also fires when entry *data* changes, so saving `initial_import_done` would reload the entry and trigger a second login.
 
-6. **Reauth should only trigger for a rejected password**, not connection failures, rate limiting or an expired AccessToken.
+6. **Reauth should only trigger for a rejected password or an expired browser session**, not connection failures, rate limiting or an expired AccessToken.
 
 7. **Green Button downloads max ~31 days per request.** The coordinator chunks requests into 30-day windows.
 

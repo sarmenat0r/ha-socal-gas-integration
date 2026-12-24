@@ -20,6 +20,9 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from .api import SoCalGasAPI, SoCalGasAuthError, SoCalGasConnectionError
@@ -27,6 +30,7 @@ from .const import (
     CONF_ACCOUNT_NAME,
     CONF_ACCOUNT_NUMBER,
     CONF_BROWSERLESS_URL,
+    CONF_COOKIE,
     CONF_LOOKBACK_DAYS,
     CONF_METER_NUMBER,
     CONF_PASSWORD,
@@ -39,6 +43,7 @@ from .const import (
     LOGGED_IN_CLIENTS,
     MIN_REFRESH_INTERVAL_HOURS,
     redact,
+    updates_automatically,
 )
 from .green_button_parser import parse_green_button_zip
 from .statistics import account_slug, async_merge_and_import
@@ -52,6 +57,15 @@ STEP_CREDENTIALS_SCHEMA = vol.Schema(
         vol.Optional(
             CONF_BROWSERLESS_URL, default=DEFAULT_BROWSERLESS_URL
         ): str,
+    }
+)
+
+# Masked, because it gives access to the account just like a password.
+STEP_COOKIE_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_COOKIE): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
     }
 )
 
@@ -84,6 +98,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         self._account_name: str = ""
         self._username: str = ""
         self._password: str = ""
+        self._cookie: str | None = None
         self._browserless_url: str = DEFAULT_BROWSERLESS_URL
         self._account_number: str = ""
         self._meter_number: str = ""
@@ -109,7 +124,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the initial step — show menu to choose login or upload."""
         return self.async_show_menu(
             step_id="user",
-            menu_options=["credentials", "upload"],
+            menu_options=["credentials", "cookie", "upload"],
         )
 
     async def async_step_credentials(
@@ -155,6 +170,43 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="credentials",
             data_schema=STEP_CREDENTIALS_SCHEMA,
+            errors=errors,
+        )
+
+    async def async_step_cookie(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the browser cookie step."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            api = SoCalGasAPI(cookie=user_input[CONF_COOKIE])
+            try:
+                account_info = await api.authenticate()
+                self._account_number = account_info.account_number
+                self._meter_number = account_info.meter_number
+                self._cookie = api.cookie
+                self._api = api
+            except SoCalGasAuthError as err:
+                _LOGGER.warning("Authentication failed: %s", err)
+                errors["base"] = "invalid_cookie"
+                await api.close()
+            except SoCalGasConnectionError as err:
+                _LOGGER.warning("Connection error: %s", err)
+                errors["base"] = "site_unavailable"
+                await api.close()
+            else:
+                if any(
+                    entry.data.get(CONF_ACCOUNT_NUMBER) == self._account_number
+                    for entry in self._async_current_entries()
+                ):
+                    await api.close()
+                    return self.async_abort(reason="already_configured")
+                return await self.async_step_account_name()
+
+        return self.async_show_form(
+            step_id="cookie",
+            data_schema=STEP_COOKIE_SCHEMA,
             errors=errors,
         )
 
@@ -224,13 +276,19 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                     self._account_number
                 ] = self._api
 
+            if self._cookie:
+                login = {CONF_COOKIE: self._cookie}
+            else:
+                login = {
+                    CONF_USERNAME: self._username,
+                    CONF_PASSWORD: self._password,
+                    CONF_BROWSERLESS_URL: self._browserless_url,
+                }
             return self.async_create_entry(
                 title=self._account_name,
                 data={
                     CONF_ACCOUNT_NAME: self._account_name,
-                    CONF_USERNAME: self._username,
-                    CONF_PASSWORD: self._password,
-                    CONF_BROWSERLESS_URL: self._browserless_url,
+                    **login,
                     CONF_ACCOUNT_NUMBER: self._account_number,
                     CONF_METER_NUMBER: self._meter_number,
                     CONF_LOOKBACK_DAYS: self._lookback_days,
@@ -318,7 +376,62 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         self, entry_data: dict[str, Any]
     ) -> ConfigFlowResult:
         """Handle re-authentication when credentials expire."""
+        if entry_data.get(CONF_COOKIE):
+            return await self.async_step_reauth_cookie()
         return await self.async_step_reauth_confirm()
+
+    async def _finish_reauth(
+        self, api: SoCalGasAPI, login: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """Log in to check the new login details, then store them."""
+        reauth_entry = self._get_reauth_entry()
+        account_info = await api.authenticate()
+        known_account = reauth_entry.data.get(CONF_ACCOUNT_NUMBER)
+        if known_account and known_account != account_info.account_number:
+            # Its data would be mixed into this account's history.
+            raise _WrongAccount
+
+        if api.cookie:
+            login = {**login, CONF_COOKIE: api.cookie}
+        # The reloaded entry picks this up instead of logging in again.
+        self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[
+            account_info.account_number
+        ] = api
+        return self.async_update_reload_and_abort(
+            reauth_entry,
+            data={
+                **reauth_entry.data,
+                **login,
+                CONF_ACCOUNT_NUMBER: account_info.account_number,
+                CONF_METER_NUMBER: account_info.meter_number,
+            },
+        )
+
+    async def async_step_reauth_cookie(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for a new cookie when the browser session expires."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            api = SoCalGasAPI(cookie=user_input[CONF_COOKIE])
+            try:
+                return await self._finish_reauth(api, {})
+            except _WrongAccount:
+                errors["base"] = "wrong_account"
+            except SoCalGasAuthError:
+                errors["base"] = "invalid_cookie"
+            except SoCalGasConnectionError:
+                errors["base"] = "site_unavailable"
+            finally:
+                # Only drops the connection; the client reconnects when used.
+                await api.close()
+
+        return self.async_show_form(
+            step_id="reauth_cookie",
+            data_schema=STEP_COOKIE_SCHEMA,
+            errors=errors,
+        )
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
@@ -338,25 +451,12 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                 browserless_url=browserless_url,
             )
             try:
-                account_info = await api.authenticate()
-                known_account = reauth_entry.data.get(CONF_ACCOUNT_NUMBER)
-                if known_account and known_account != account_info.account_number:
-                    # Its data would be mixed into this account's history.
-                    raise _WrongAccount
-
-                # The reloaded entry picks this up instead of logging in again.
-                self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[
-                    account_info.account_number
-                ] = api
-                return self.async_update_reload_and_abort(
-                    reauth_entry,
-                    data={
-                        **reauth_entry.data,
+                return await self._finish_reauth(
+                    api,
+                    {
                         CONF_USERNAME: user_input[CONF_USERNAME],
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
                         CONF_BROWSERLESS_URL: browserless_url,
-                        CONF_ACCOUNT_NUMBER: account_info.account_number,
-                        CONF_METER_NUMBER: account_info.meter_number,
                     },
                 )
             except _WrongAccount:
@@ -406,8 +506,8 @@ class SoCalGasOptionsFlow(OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         """Show menu with available options."""
         menu_options = ["upload", "settings"]
-        # Only show re-download for credential-based entries
-        if self._entry.data.get(CONF_USERNAME):
+        # Only show re-download for entries that can log in
+        if updates_automatically(self._entry.data):
             menu_options.insert(0, "redownload")
         return self.async_show_menu(
             step_id="init",

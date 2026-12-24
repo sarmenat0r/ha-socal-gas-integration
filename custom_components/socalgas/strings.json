@@ -6,6 +6,7 @@
         "description": "Choose how to set up your SoCal Gas account.",
         "menu_options": {
           "credentials": "Log in with socalgas.com credentials",
+          "cookie": "Use a cookie from a logged-in browser",
           "upload": "Upload a Green Button data file"
         }
       },
@@ -19,6 +20,13 @@
         },
         "data_description": {
           "browserless_url": "URL of your Browserless Chrome instance. For Docker, use http://browserless:3000. For the HA add-on, use http://addon-browserless-chrome:3000. Append ?token=YOUR_TOKEN if authentication is enabled."
+        }
+      },
+      "cookie": {
+        "title": "SoCal Gas Browser Cookie",
+        "description": "Use a browser session you are already logged in to. Browserless Chrome is not needed. The cookie is stored locally and only used to download your usage data.\n\n1. Log in at [myaccount.socalgas.com](https://myaccount.socalgas.com) in a desktop browser.\n2. Press F12, open the **Network** tab and reload the page.\n3. Select a request to **myaccount.socalgas.com** and find **Cookie** under Request Headers.\n4. Copy its whole value and paste it below.\n\nThen close the browser tab without logging out, because logging out ends the session.\n\nWhen the session expires, Home Assistant will ask you for a new cookie.",
+        "data": {
+          "cookie": "Cookie"
         }
       },
       "account_name": {
@@ -61,13 +69,22 @@
           "password": "Password",
           "browserless_url": "Browserless URL"
         }
+      },
+      "reauth_cookie": {
+        "title": "Re-authenticate SoCal Gas",
+        "description": "Your SoCal Gas browser session has expired. Please enter a new cookie.\n\n1. Log in at [myaccount.socalgas.com](https://myaccount.socalgas.com) in a desktop browser.\n2. Press F12, open the **Network** tab and reload the page.\n3. Select a request to **myaccount.socalgas.com** and find **Cookie** under Request Headers.\n4. Copy its whole value and paste it below.\n\nThen close the browser tab without logging out, because logging out ends the session.",
+        "data": {
+          "cookie": "Cookie"
+        }
       }
     },
     "error": {
       "invalid_file": "Could not parse the uploaded file. Please upload a valid Green Button ZIP from socalgas.com.",
       "no_data": "The uploaded file contained no usage data.",
       "invalid_auth": "Invalid username or password.",
-      "wrong_account": "These credentials belong to a different SoCal Gas account. Add that account separately instead.",
+      "invalid_cookie": "SoCal Gas did not accept this cookie. Log in again in your browser and copy the whole Cookie value.",
+      "site_unavailable": "Could not connect to SoCal Gas. The site may be down or rate-limiting requests \u2014 wait a few minutes and try again.",
+      "wrong_account": "This login belongs to a different SoCal Gas account. Add that account separately instead.",
       "invalid_name": "Enter a name containing letters or numbers.",
       "name_in_use": "Another SoCal Gas account already uses this name. Choose a different one.",
       "cannot_connect": "Could not connect. Check that Browserless Chrome is running and reachable at the configured URL, or the site may be rate-limiting requests \u2014 wait a few minutes and try again."

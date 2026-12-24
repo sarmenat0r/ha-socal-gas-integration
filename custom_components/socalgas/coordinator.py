@@ -20,10 +20,17 @@ from homeassistant.helpers.update_coordinator import (
 )
 from homeassistant.util import dt as dt_util
 
-from .api import SoCalGasAPI, SoCalGasAuthError, SoCalGasConnectionError
+from .api import (
+    AccountInfo,
+    SoCalGasAPI,
+    SoCalGasAuthError,
+    SoCalGasConnectionError,
+    SoCalGasSessionExpired,
+)
 from .const import (
     CONF_ACCOUNT_NUMBER,
     CONF_BROWSERLESS_URL,
+    CONF_COOKIE,
     CONF_LAST_UPDATE,
     CONF_LOOKBACK_DAYS,
     CONF_PASSWORD,
@@ -35,6 +42,7 @@ from .const import (
     MIN_REFRESH_INTERVAL_HOURS,
     PACIFIC,
     redact,
+    updates_automatically,
 )
 from .green_button_parser import drop_unpublished_hours, parse_green_button_xml
 from .statistics import account_slug, async_merge_and_import
@@ -94,6 +102,28 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
             return self.update_interval - elapsed
         return None
 
+    def _new_client(self) -> SoCalGasAPI:
+        """Create a client that logs in the way this entry was set up."""
+        data = self.entry.data
+        return SoCalGasAPI(
+            data.get(CONF_USERNAME, ""),
+            data.get(CONF_PASSWORD, ""),
+            browserless_url=data.get(CONF_BROWSERLESS_URL),
+            cookie=data.get(CONF_COOKIE),
+        )
+
+    async def _log_in(self, api: SoCalGasAPI) -> AccountInfo:
+        """Log in, keeping any cookies the site updates for the next login."""
+        used = self.entry.data.get(CONF_COOKIE)
+        try:
+            return await api.authenticate()
+        finally:
+            # Unless a new cookie was entered in the meantime.
+            if used and api.cookie and self.entry.data.get(CONF_COOKIE) == used:
+                self.hass.config_entries.async_update_entry(
+                    self.entry, data={**self.entry.data, CONF_COOKIE: api.cookie}
+                )
+
     async def _async_update_data(self) -> dict:
         """Fetch new data from SoCal Gas.
 
@@ -101,16 +131,12 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         lookback_days. On all subsequent runs (including after restarts),
         fetches from 20 days before the latest stored hour.
         """
-        username = self.entry.data.get(CONF_USERNAME)
-        password = self.entry.data.get(CONF_PASSWORD)
-        if not username or not password:
+        if not updates_automatically(self.entry.data):
             raise UpdateFailed("No credentials configured")
-
-        browserless_url = self.entry.data.get(CONF_BROWSERLESS_URL)
 
         async with self._download_lock:
             try:
-                return await self._do_update(username, password, browserless_url)
+                return await self._do_update()
             except Exception as err:
                 # Later refreshes retry quietly, but someone is waiting for the
                 # first import.
@@ -118,7 +144,7 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                     self._notify_failure("Import", err)
                 raise
 
-    async def _do_update(self, username: str, password: str, browserless_url: str | None = None) -> dict:
+    async def _do_update(self) -> dict:
         """Run the actual update (must be called under _download_lock)."""
         # Reuse the already-authenticated API from the config flow if
         # available, to avoid a second login that triggers rate limiting.
@@ -130,12 +156,12 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
             api = pending_api
         else:
             _LOGGER.info("Creating new API session, will authenticate")
-            api = SoCalGasAPI(username, password, browserless_url=browserless_url)
+            api = self._new_client()
         try:
             if not pending_api:
                 _LOGGER.info("Authenticating with SoCal Gas...")
                 try:
-                    account_info = await api.authenticate()
+                    await self._log_in(api)
                     _LOGGER.info("Authentication successful")
                 except SoCalGasAuthError as err:
                     message = redact(err)
@@ -153,8 +179,10 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                         )
                     # "from None": the original error may contain the
                     # Browserless token, and HA logs chained tracebacks.
-                    if LOGIN_REJECTED in err_msg:
-                        # Prompts for new credentials and stops retrying.
+                    if LOGIN_REJECTED in err_msg or isinstance(
+                        err, SoCalGasSessionExpired
+                    ):
+                        # Prompts for a new login and stops retrying.
                         raise ConfigEntryAuthFailed(message) from None
                     raise UpdateFailed(message) from None
                 except SoCalGasConnectionError as err:
@@ -270,18 +298,14 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
             "Redownload requested: %s to %s",
             start_date.date(), end_date.date(),
         )
-        username = self.entry.data.get(CONF_USERNAME)
-        password = self.entry.data.get(CONF_PASSWORD)
-        if not username or not password:
+        if not updates_automatically(self.entry.data):
             _LOGGER.error("Cannot redownload: no credentials configured")
             return
 
-        browserless_url = self.entry.data.get(CONF_BROWSERLESS_URL)
-
         async with self._download_lock:
-            api = SoCalGasAPI(username, password, browserless_url=browserless_url)
+            api = self._new_client()
             try:
-                await api.authenticate()
+                await self._log_in(api)
                 await self._download_range(
                     api, start_date, end_date, label="Re-download",
                 )

@@ -15,7 +15,11 @@ from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.socalgas.api import SoCalGasAuthError, SoCalGasConnectionError
+from custom_components.socalgas.api import (
+    SoCalGasAuthError,
+    SoCalGasConnectionError,
+    SoCalGasSessionExpired,
+)
 from custom_components.socalgas.browser import _LOGIN_JS
 from custom_components.socalgas.const import DOMAIN
 from custom_components.socalgas.green_button_parser import GreenButtonReading
@@ -496,3 +500,109 @@ async def test_evening_download_does_not_ask_for_tomorrow(
     # The API client sends the calendar date of whatever it is given.
     assert api.downloads[0][0].strftime("%m/%d/%y") == "12/18/26"
     assert api.downloads[-1][1].strftime("%m/%d/%y") == "12/23/26"
+
+
+def cookie_entry(account_entry, **data):
+    entry = account_entry(cookie="sid=pasted", **data)
+    login = {"username", "password", "browserless_url"}
+    return type(entry)(
+        domain=DOMAIN, version=2, title="Home",
+        data={k: v for k, v in entry.data.items() if k not in login},
+    )
+
+
+async def cookie_flow(ha):
+    flow = await ha.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    assert "cookie" in flow["menu_options"]
+    flow = await ha.config_entries.flow.async_configure(
+        flow["flow_id"], {"next_step_id": "cookie"}
+    )
+    return await ha.config_entries.flow.async_configure(
+        flow["flow_id"], {"cookie": "sid=pasted"}
+    )
+
+
+async def test_setup_with_a_cookie_imports_data(ha, fake_api, read_stats):
+    api = fake_api(rows=recent_rows(), updated_cookie="sid=updated")
+    flow = await cookie_flow(ha)
+    for answer in ({"account_name": "Home"}, {"lookback_days": 5}, {}):
+        flow = await ha.config_entries.flow.async_configure(flow["flow_id"], answer)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert flow["type"] is FlowResultType.CREATE_ENTRY
+    assert flow["result"].data["cookie"] == "sid=updated"
+    assert "password" not in flow["result"].data
+    assert len(await read_stats(USAGE)) == 3
+    assert api.logins == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (SoCalGasSessionExpired("expired"), "invalid_cookie"),
+        (SoCalGasConnectionError("site down"), "site_unavailable"),
+    ],
+)
+async def test_unusable_cookie_is_explained(ha, fake_api, error, shown):
+    fake_api(auth_error=error)
+    result = await cookie_flow(ha)
+    assert result["step_id"] == "cookie"
+    assert result["errors"] == {"base": shown}
+
+
+async def test_cookie_for_a_known_account_is_not_added_twice(ha, fake_api, account_entry):
+    fake_api()
+    account_entry().add_to_hass(ha)
+    assert (await cookie_flow(ha))["reason"] == "already_configured"
+
+
+async def test_cookies_updated_by_the_site_are_kept(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows(), updated_cookie="sid=updated")
+    entry = cookie_entry(account_entry)
+    await start(ha, entry)
+    assert entry.data["cookie"] == "sid=updated"
+    assert entry.data["initial_import_done"] is True
+    fake_api(rows=recent_rows(), updated_cookie="sid=newer")
+    await redownload(ha, entry)
+    assert entry.data["cookie"] == "sid=newer"
+
+
+async def test_running_update_does_not_replace_a_new_cookie(ha, fake_api, account_entry):
+    gate = asyncio.Event()
+    fake_api(rows=recent_rows(), gate=gate, updated_cookie="sid=updated")
+    entry = cookie_entry(account_entry)
+    entry.add_to_hass(ha)
+    await ha.config_entries.async_setup(entry.entry_id)
+    ha.config_entries.async_update_entry(entry, data={**entry.data, "cookie": "sid=new"})
+    gate.set()
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert entry.data["cookie"] == "sid=new"
+
+
+async def test_expired_session_asks_for_a_new_cookie(
+    ha, fake_api, account_entry, read_stats
+):
+    api = fake_api(rows=recent_rows(), auth_error=SoCalGasSessionExpired("expired"))
+    entry = cookie_entry(account_entry)
+    await start(ha, entry)
+    (flow,) = reauth_flows(ha)
+    assert flow["step_id"] == "reauth_cookie"
+    result = await ha.config_entries.flow.async_configure(
+        flow["flow_id"], {"cookie": "sid=stale"}
+    )
+    assert result["errors"] == {"base": "invalid_cookie"}
+    api.auth_error = None
+    api.logins = 0
+    result = await ha.config_entries.flow.async_configure(
+        flow["flow_id"], {"cookie": "sid=new"}
+    )
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["cookie"] == "sid=new"
+    assert len(await read_stats(USAGE)) == 3
+    assert api.logins == 1
+
+
+async def test_site_outage_does_not_ask_for_a_cookie(ha, fake_api, account_entry):
+    fake_api(auth_error=SoCalGasConnectionError("site down"))
+    await start(ha, cookie_entry(account_entry))
+    assert reauth_flows(ha) == []

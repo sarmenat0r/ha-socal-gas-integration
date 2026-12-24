@@ -46,16 +46,19 @@ def green_button_zip(rows: list[Row]) -> bytes:
 class FakeAPI:
     """Stands in for SoCalGasAPI so no test ever contacts SoCal Gas."""
 
-    def __init__(self, rows=(), auth_error=None, download_error=None, gate=None):
+    def __init__(self, rows=(), auth_error=None, download_error=None, gate=None, updated_cookie=None):
         self.rows = list(rows)
         self.auth_error = auth_error
         self.download_error = download_error
         self.gate = gate
+        self.updated_cookie = updated_cookie
+        self.cookie = None
         self.logins = 0
         self.downloads: list[tuple[datetime, datetime]] = []
         self.account_info = ACCOUNT
 
     def __call__(self, *args, **kwargs):
+        self.cookie = kwargs.get("cookie")
         return self
 
     async def authenticate(self):
@@ -64,6 +67,8 @@ class FakeAPI:
             await self.gate.wait()
         if self.auth_error:
             raise self.auth_error
+        if self.cookie and self.updated_cookie:
+            self.cookie = self.updated_cookie
         return ACCOUNT
 
     async def download_green_button(self, start_date, end_date):

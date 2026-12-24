@@ -1,5 +1,7 @@
 """Constants for the SoCal Gas integration."""
 import re
+from collections.abc import Mapping
+from typing import Any
 from zoneinfo import ZoneInfo
 
 DOMAIN = "socalgas"
@@ -7,6 +9,7 @@ CONF_UPLOADED_FILE = "uploaded_file"
 CONF_ACCOUNT_NAME = "account_name"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
+CONF_COOKIE = "cookie"
 CONF_ACCOUNT_NUMBER = "account_number"
 CONF_METER_NUMBER = "meter_number"
 CONF_LOOKBACK_DAYS = "lookback_days"
@@ -21,6 +24,13 @@ LOGGED_IN_CLIENTS = "socalgas_logged_in_clients"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 CONF_BROWSERLESS_URL = "browserless_url"
 DEFAULT_BROWSERLESS_URL = "http://browserless:3000"
+
+
+def updates_automatically(data: Mapping[str, Any]) -> bool:
+    """Return whether an entry can log in, rather than relying on uploads."""
+    return bool(
+        data.get(CONF_COOKIE) or (data.get(CONF_USERNAME) and data.get(CONF_PASSWORD))
+    )
 
 
 def redact(message: object) -> str:

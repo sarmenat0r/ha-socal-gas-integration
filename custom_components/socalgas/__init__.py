@@ -7,7 +7,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
 
-from .const import CONF_BROWSERLESS_URL, CONF_USERNAME, DEFAULT_BROWSERLESS_URL, DOMAIN
+from .const import (
+    CONF_BROWSERLESS_URL,
+    CONF_USERNAME,
+    DEFAULT_BROWSERLESS_URL,
+    DOMAIN,
+    updates_automatically,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -30,8 +36,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up SoCal Gas from a config entry."""
     hass.data.setdefault(DOMAIN, {})
 
-    # Only set up coordinator if credentials are configured
-    if entry.data.get(CONF_USERNAME):
+    # Only set up coordinator if a login is configured
+    if updates_automatically(entry.data):
         from .coordinator import SoCalGasCoordinator
 
         coordinator = SoCalGasCoordinator(hass, entry)
