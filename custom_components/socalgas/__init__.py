@@ -41,20 +41,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # straight to long-term statistics), we add a no-op listener.
         entry.async_on_unload(coordinator.async_add_listener(lambda: None))
 
-        # Start the first refresh in the background so the config flow
-        # finishes immediately. Progress is reported via notifications.
-        await coordinator.async_request_refresh()
-
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+        # A login plus a long import can take minutes, so neither the config
+        # flow nor HA startup may wait for it. Cancelled if the entry unloads.
+        entry.async_create_background_task(
+            hass, coordinator.async_refresh(), f"{DOMAIN}_first_refresh"
+        )
 
     return True
-
-
-async def _async_options_updated(
-    hass: HomeAssistant, entry: ConfigEntry
-) -> None:
-    """Reload the entry when options change."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

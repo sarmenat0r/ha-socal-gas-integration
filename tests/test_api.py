@@ -1,15 +1,9 @@
 """Tests for the SoCal Gas API client."""
 import asyncio
-import sys
 from unittest.mock import MagicMock
 
 import pytest
 
-# Mock homeassistant modules before importing api.py since it's in the
-# socalgas package which imports homeassistant in __init__.py
-sys.modules.setdefault("homeassistant", MagicMock())
-sys.modules.setdefault("homeassistant.config_entries", MagicMock())
-sys.modules.setdefault("homeassistant.core", MagicMock())
 
 from custom_components.socalgas.api import (  # noqa: E402
     AccountInfo,
@@ -52,14 +46,14 @@ class TestSoCalGasAPI:
         """Test that authenticate raises if no browserless URL configured."""
         api = SoCalGasAPI("test@email.com", "testpassword")
         with pytest.raises(SoCalGasAuthError, match="Browserless Chrome is not configured"):
-            asyncio.get_event_loop().run_until_complete(api.authenticate())
+            asyncio.run(api.authenticate())
 
     def test_download_without_auth_raises(self, api):
         """Test that download raises if not authenticated."""
         from datetime import datetime, timezone
 
         with pytest.raises(SoCalGasAuthError, match="Must authenticate"):
-            asyncio.get_event_loop().run_until_complete(
+            asyncio.run(
                 api.download_green_button(
                     datetime(2025, 1, 1, tzinfo=timezone.utc),
                     datetime(2025, 2, 1, tzinfo=timezone.utc),
@@ -68,7 +62,7 @@ class TestSoCalGasAPI:
 
     def test_close_without_session(self, api):
         """Test that close works even without a session."""
-        asyncio.get_event_loop().run_until_complete(api.close())
+        asyncio.run(api.close())
 
     def test_close_with_external_session(self):
         """Test that close does not close an external session."""
@@ -79,7 +73,7 @@ class TestSoCalGasAPI:
             session=mock_session,
             browserless_url="http://browserless:3000",
         )
-        asyncio.get_event_loop().run_until_complete(api.close())
+        asyncio.run(api.close())
         mock_session.close.assert_not_called()
 
 

@@ -2,19 +2,13 @@
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-# Mock homeassistant before importing the package
-sys.modules.setdefault("homeassistant", MagicMock())
-sys.modules.setdefault("homeassistant.config_entries", MagicMock())
-sys.modules.setdefault("homeassistant.core", MagicMock())
 
 from custom_components.socalgas.green_button_parser import GreenButtonReading
 from custom_components.socalgas.statistics import (
     readings_to_hourly_statistics,
-    StatisticEntry,
 )
 
 

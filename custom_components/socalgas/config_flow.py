@@ -7,7 +7,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components.file_upload import process_uploaded_file
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlowWithReload
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     DateSelector,
@@ -36,15 +36,10 @@ from .const import (
     DEFAULT_BROWSERLESS_URL,
     DEFAULT_REFRESH_INTERVAL_HOURS,
     DOMAIN,
+    redact,
 )
 from .green_button_parser import parse_green_button_zip
-from .statistics import (
-    async_get_existing_states,
-    async_get_prior_sums,
-    async_import_to_ha,
-    merge_readings_with_existing,
-    readings_to_hourly_statistics,
-)
+from .statistics import account_slug, async_merge_and_import
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,6 +85,18 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         self._lookback_days: int = 365
         self._accounts: list[dict] = []
 
+    def _name_errors(self, account_name: str) -> dict[str, str]:
+        """Reject names that would share statistics with another account."""
+        slug = account_slug(account_name)
+        if not slug:
+            return {CONF_ACCOUNT_NAME: "invalid_name"}
+        if any(
+            account_slug(entry.data.get(CONF_ACCOUNT_NAME, "home")) == slug
+            for entry in self._async_current_entries()
+        ):
+            return {CONF_ACCOUNT_NAME: "name_in_use"}
+        return {}
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -122,16 +129,22 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._account_number = account_info.account_number
                 self._meter_number = account_info.meter_number
                 self._api = api
-
-                return await self.async_step_account_name()
             except SoCalGasAuthError as err:
-                _LOGGER.warning("Authentication failed: %s", err)
+                _LOGGER.warning("Authentication failed: %s", redact(err))
                 errors["base"] = "invalid_auth"
                 await api.close()
             except SoCalGasConnectionError as err:
-                _LOGGER.warning("Connection error: %s", err)
+                _LOGGER.warning("Connection error: %s", redact(err))
                 errors["base"] = "cannot_connect"
                 await api.close()
+            else:
+                if any(
+                    entry.data.get(CONF_ACCOUNT_NUMBER) == self._account_number
+                    for entry in self._async_current_entries()
+                ):
+                    await api.close()
+                    return self.async_abort(reason="already_configured")
+                return await self.async_step_account_name()
 
         return self.async_show_form(
             step_id="credentials",
@@ -143,9 +156,12 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle account naming after successful login."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            self._account_name = user_input[CONF_ACCOUNT_NAME]
-            return await self.async_step_lookback()
+            errors = self._name_errors(user_input[CONF_ACCOUNT_NAME])
+            if not errors:
+                self._account_name = user_input[CONF_ACCOUNT_NAME]
+                return await self.async_step_lookback()
 
         # Build a default name from the account number
         default_name = f"Gas {self._account_number[-4:]}" if self._account_number else "Home"
@@ -157,6 +173,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Required(CONF_ACCOUNT_NAME, default=default_name): str,
                 }
             ),
+            errors=errors,
             description_placeholders={
                 "account_number": self._account_number,
                 "meter_number": self._meter_number,
@@ -258,11 +275,15 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             self._upload_readings = readings
             self._upload_reading_count = reading_count
 
+        errors: dict[str, str] = {}
         if user_input is not None:
+            errors = self._name_errors(user_input[CONF_ACCOUNT_NAME])
+
+        if user_input is not None and not errors:
             self._account_name = user_input[CONF_ACCOUNT_NAME]
-            stats = readings_to_hourly_statistics(self._upload_readings)
-            name_slug = self._account_name.lower().replace(" ", "_")
-            await async_import_to_ha(self.hass, stats, name_slug)
+            await async_merge_and_import(
+                self.hass, self._upload_readings, account_slug(self._account_name)
+            )
             _LOGGER.info(
                 "Imported %d readings for %s",
                 self._upload_reading_count,
@@ -283,6 +304,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Required(CONF_ACCOUNT_NAME, default="Home"): str,
                 }
             ),
+            errors=errors,
         )
 
     async def async_step_reauth(
@@ -296,9 +318,9 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle re-authentication confirmation."""
         errors: dict[str, str] = {}
+        reauth_entry = self._get_reauth_entry()
 
         if user_input is not None:
-            reauth_entry = self._get_reauth_entry()
             browserless_url = user_input.get(
                 CONF_BROWSERLESS_URL,
                 reauth_entry.data.get(CONF_BROWSERLESS_URL, DEFAULT_BROWSERLESS_URL),
@@ -332,7 +354,20 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=STEP_CREDENTIALS_SCHEMA,
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_USERNAME, default=reauth_entry.data[CONF_USERNAME]
+                    ): str,
+                    vol.Required(CONF_PASSWORD): str,
+                    vol.Optional(
+                        CONF_BROWSERLESS_URL,
+                        default=reauth_entry.data.get(
+                            CONF_BROWSERLESS_URL, DEFAULT_BROWSERLESS_URL
+                        ),
+                    ): str,
+                }
+            ),
             errors=errors,
         )
 
@@ -342,7 +377,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             return parse_green_button_zip(file_path)
 
 
-class SoCalGasOptionsFlow(OptionsFlow):
+class SoCalGasOptionsFlow(OptionsFlowWithReload):
     """Handle options for SoCal Gas."""
 
     def __init__(self, config_entry):
@@ -386,6 +421,10 @@ class SoCalGasOptionsFlow(OptionsFlow):
                 end = datetime.combine(
                     end_date, datetime.min.time(), tzinfo=timezone.utc
                 )
+                if start == end:
+                    # A range needs two dates to cover anything. Reach back
+                    # rather than forward, which could ask for tomorrow.
+                    start -= timedelta(days=1)
                 coordinator = self.hass.data[DOMAIN].get(self._entry.entry_id)
                 if coordinator:
                     self._entry.async_create_background_task(
@@ -432,29 +471,15 @@ class SoCalGasOptionsFlow(OptionsFlow):
                 if not readings:
                     errors["base"] = "no_data"
                 else:
-                    name_slug = self._entry.data.get(
-                        CONF_ACCOUNT_NAME, "home"
-                    ).lower().replace(" ", "_")
-                    earliest_reading = min(r.start for r in readings)
-                    # Merge with existing data so sums stay consistent
-                    existing = await async_get_existing_states(
-                        self.hass, name_slug, earliest_reading
+                    name_slug = account_slug(
+                        self._entry.data.get(CONF_ACCOUNT_NAME, "home")
                     )
-                    merged = merge_readings_with_existing(
-                        readings, existing
-                    )
-                    prior_usage, prior_cost = await async_get_prior_sums(
-                        self.hass, name_slug, merged[0].start
-                    )
-                    stats = readings_to_hourly_statistics(
-                        merged, prior_usage, prior_cost
-                    )
-                    await async_import_to_ha(
-                        self.hass, stats, name_slug
+                    stats = await async_merge_and_import(
+                        self.hass, readings, name_slug
                     )
                     _LOGGER.info(
-                        "Re-imported %d readings (%d merged with existing)",
-                        len(readings), len(merged),
+                        "Imported %d readings (%d hours recalculated)",
+                        len(readings), len(stats),
                     )
                     return self.async_create_entry(data=self._entry.options)
             except Exception as err:

@@ -67,6 +67,8 @@
       "invalid_file": "Could not parse the uploaded file. Please upload a valid Green Button ZIP from socalgas.com.",
       "no_data": "The uploaded file contained no usage data.",
       "invalid_auth": "Invalid username or password.",
+      "invalid_name": "Enter a name containing letters or numbers.",
+      "name_in_use": "Another SoCal Gas account already uses this name. Choose a different one.",
       "cannot_connect": "Could not connect. Check that Browserless Chrome is running and reachable at the configured URL, or the site may be rate-limiting requests \u2014 wait a few minutes and try again."
     },
     "abort": {

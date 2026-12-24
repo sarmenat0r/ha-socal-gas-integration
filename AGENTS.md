@@ -12,36 +12,31 @@ Home Assistant custom integration for SoCal Gas (Southern California Gas Company
 
 ### Two Setup Paths
 
-1. **Credentials (automated):** User provides socalgas.com login → Playwright sidecar handles browser login → captures AccessToken → downloads Green Button data daily via SmartCMobile API
+1. **Credentials (automated):** User provides socalgas.com login → Browserless Chrome handles browser login → captures AccessToken → downloads Green Button data daily via SmartCMobile API
 2. **File Upload (manual):** User uploads a Green Button ZIP downloaded from socalgas.com → parsed and imported immediately
 
 ### Authentication Flow (Credentials Path)
 
 ```
 SoCalGasAPI.authenticate()
-  → Try plain HTTP login (myaccount.socalgas.com JSON API)
-  → If bot-blocked → Fall back to Playwright sidecar (HTTP call)
-  → Get account number (SmartCMobile API)
+  → POST Puppeteer script to Browserless /function (browser.py)
+  → Script logs in and captures the AccessToken and account number
   → Get GNN mapping (meter number, GNN ID)
-  → Download Green Button ZIP (SmartCMobile API)
+  → Download Green Button ZIPs over plain HTTP with the AccessToken
 ```
 
-The socalgas.com login is a JavaScript SPA (Stencil.js web components, shadow DOM). The AccessToken is generated client-side, which is why Playwright is needed when plain HTTP fails.
-
-### Playwright Sidecar
-
-A separate Docker container (`playwright-sidecar/`) running headless Chromium via aiohttp. Required because Playwright can't install on Alpine Linux (HA's Docker base image uses musl libc).
-
-- `GET /health` → health check
-- `POST /authenticate` → `{"username": "...", "password": "..."}` → `{"access_token": "...", "account_number": "..."}`
-- Communicates with HA over Docker network via `SOCALGAS_BROWSER_URL` env var
+`browser.py` returns `error_type` "auth", "interstitial" or "connection". The coordinator recognises a rejected password by the script's message text (`LOGIN_REJECTED`); a test keeps the two in step.
 
 ### Data Pipeline
 
 ```
-Green Button ZIP → parse XML → GreenButtonReading[] → readings_to_hourly_statistics() → StatisticEntry[] → async_import_to_ha() → HA Recorder
+Green Button ZIP → parse XML → GreenButtonReading[] → async_merge_and_import() → HA Recorder
 ```
 
+- Imports run one at a time and wait for earlier writes to commit. Don't replace that wait with `async_block_till_done()`: it returns early while the last write is still in progress. Tests for this need a file-backed database (`tests/test_import_timing.py`)
+- Every import must go through `async_merge_and_import()`. Each stored hour holds a running total, so skipping the merge corrupts later totals
+- Reading start times must be UTC. Python never treats a Pacific time in a clock-change hour as equal to its UTC counterpart
+- `account_slug()` builds statistic IDs; HA rejects anything but lowercase letters, digits and single underscores
 - `async_add_external_statistics` is idempotent — duplicate timestamps are overwritten
 - Statistics are external (not entities), visible in Energy Dashboard and Developer Tools → Statistics
 
@@ -51,69 +46,49 @@ Green Button ZIP → parse XML → GreenButtonReading[] → readings_to_hourly_s
 |------|---------|
 | `config_flow.py` | Setup wizard — menu (credentials/upload), account naming, lookback config |
 | `api.py` | SoCal Gas API client — login, SSO, GNN mapping, Green Button download |
-| `browser.py` | HTTP client to Playwright sidecar |
+| `browser.py` | Browserless Chrome login script and HTTP client |
 | `coordinator.py` | DataUpdateCoordinator — daily fetches, chunked historical import |
 | `statistics.py` | Converts readings to HA statistics format (ft³ + USD) |
 | `green_button_parser.py` | Parses Green Button ESPI XML |
 | `const.py` | Constants and config keys |
 | `__init__.py` | Entry setup — creates coordinator if credentials exist |
-| `playwright-sidecar/server.py` | Standalone Playwright server |
 
 ## API Endpoints Used
 
+Beyond the pages the browser visits:
+
 | Endpoint | Base | Auth | Purpose |
 |----------|------|------|---------|
-| `/public/api/v1/web-user/authentication/login` | myaccount.socalgas.com | None | Login |
-| `/api/v1/web-user/authentication/validate-and-refresh-session` | myaccount.socalgas.com | Cookies | Session refresh |
-| `/api/v1/web-user/authentication/initialize-ways-to-save` | myaccount.socalgas.com | Cookies | SSO bridge |
 | `/connectorsso/api/account/list` | socal.smartcmobile.com | AccessToken | Account list |
 | `/connectorsso/api/usage/gnnmapping` | socal.smartcmobile.com | AccessToken | Meter mapping |
 | `/greenbuttonservices/api/greenbutton/zipfile` | socal.smartcmobile.com | AccessToken | Usage data |
 
 ## Common Pitfalls
 
-1. **SoCal Gas rate limits aggressively.** Repeated logins within minutes cause redirect to `/ui/error`. The sidecar detects this and returns 500. Wait a few minutes.
+1. **SoCal Gas rate limits aggressively.** Repeated logins within minutes cause redirect to `/ui/error`. The login script reports this as a connection error. Wait a few minutes.
 
 2. **SmartCMobile API responses have inconsistent shapes.** Account list returns a bare JSON array `[{...}]`, not `{"accounts": [...]}`. GNN mapping wraps in `{"GnnMeterMap": [...]}`. Always handle both.
 
-3. **DNS ad-blockers break the login page.** The SPA depends on `sdk.split.io` for feature flags. If blocked (resolves to 127.0.0.1), the page shows "Loading..." forever. The docker-compose uses `dns: 8.8.8.8` for the sidecar.
+3. **DNS ad-blockers break the login page.** The SPA depends on `sdk.split.io` for feature flags. If blocked (resolves to 127.0.0.1), the page shows "Loading..." forever. The docker-compose uses `dns: 8.8.8.8` for Browserless.
 
 4. **HA Energy Dashboard only accepts specific gas units.** Must use `ft³` (not therms). Conversion: therms × 100 = ft³.
 
-5. **`config_entry` is read-only on OptionsFlow.** Use `self._entry` instead of `self.config_entry`.
+5. **The options flow uses `OptionsFlowWithReload`; don't add an update listener.** A listener also fires when entry *data* changes, so saving `initial_import_done` would reload the entry and trigger a second login.
 
-6. **Reauth should only trigger for actual credential errors**, not connection failures or rate limiting. Check for "invalid" + "password" in the error message.
+6. **Reauth should only trigger for a rejected password**, not connection failures, rate limiting or an expired AccessToken.
 
 7. **Green Button downloads max ~31 days per request.** The coordinator chunks requests into 30-day windows.
 
 ## Testing
 
-```bash
-python -m pytest tests/ -v
-```
-
-Tests mock `homeassistant` modules and test:
-- Green Button XML parsing (real ZIP fixture included)
-- Statistics conversion (therms → ft³, running sums)
-- Browser HTTP client (mock aiohttp responses)
-- Config flow structure (menu, lookback step, source ordering)
-- API client basics
+See the README for setup. Tests run against a real Home Assistant and recorder; only the SoCal Gas API client is faked (`tests/helpers.py`), and Green Button files are synthetic.
 
 ## Development Setup
 
 ```bash
-# Run HA + sidecar
-docker compose up -d --build
-
-# Rebuild just the sidecar
-docker compose build playwright && docker compose up -d playwright
-
-# Test sidecar health
-docker exec ha-socalgas-playwright curl -s http://localhost:3000/health
+# Run HA + Browserless
+docker compose up -d
 
 # Check HA logs
-docker logs ha -f --tail=50
-
-# Nuke and restart clean
-docker compose down -v && docker compose up -d --build
+docker logs ha-socalgas-dev -f --tail=50
 ```

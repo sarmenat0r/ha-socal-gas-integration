@@ -40,7 +40,8 @@ def parse_green_button_zip(zip_path: Path | str) -> tuple[list[GreenButtonReadin
             raise ValueError("No XML file found in ZIP archive")
         with zf.open(xml_files[0]) as f:
             xml_content = f.read().decode("utf-8")
-    return parse_green_button_xml(xml_content)
+    readings, summary = parse_green_button_xml(xml_content)
+    return drop_unpublished_hours(readings), summary
 
 
 def parse_green_button_xml(xml_content: str) -> tuple[list[GreenButtonReading], GreenButtonSummary | None]:
@@ -51,6 +52,20 @@ def parse_green_button_xml(xml_content: str) -> tuple[list[GreenButtonReading], 
     readings.sort(key=lambda r: r.start)
     summary = _extract_summary(root, multiplier)
     return readings, summary
+
+
+def drop_unpublished_hours(readings: list[GreenButtonReading]) -> list[GreenButtonReading]:
+    """Remove the zeros SoCal Gas uses for hours it has no data for yet.
+
+    Exports always run to the end of their last day, padded with zeros. Storing
+    those would show no usage and could overwrite real readings. Real zeros at
+    the end are imported later, once readings follow them. Expects the complete
+    range in time order.
+    """
+    end = len(readings)
+    while end and not readings[end - 1].therms and not readings[end - 1].cost_dollars:
+        end -= 1
+    return readings[:end]
 
 
 def _extract_power_of_ten_multiplier(root: ET.Element) -> int:
@@ -78,9 +93,12 @@ def _extract_readings(root: ET.Element, multiplier: int) -> list[GreenButtonRead
         # SoCal Gas encodes Pacific local time as Unix timestamps (the
         # epoch value represents wall-clock time, not actual UTC).
         # Reinterpret: read the wall-clock numbers, attach Pacific tz.
+        # Then convert to UTC: stored statistics are keyed by UTC, and Python
+        # never treats a Pacific time in a clock-change hour as equal to its
+        # UTC counterpart, which would count that hour twice when merging.
         start = datetime.fromtimestamp(
             int(start_elem.text), tz=timezone.utc
-        ).replace(tzinfo=_PACIFIC)
+        ).replace(tzinfo=_PACIFIC).astimezone(timezone.utc)
         duration = int(duration_elem.text) if duration_elem is not None and duration_elem.text else 3600
         raw_value = int(value_elem.text) if value_elem.text else 0
         raw_cost = int(cost_elem.text) if cost_elem is not None and cost_elem.text else 0
@@ -112,7 +130,7 @@ def _extract_summary(root: ET.Element, multiplier: int) -> GreenButtonSummary | 
         if start_elem is not None and start_elem.text:
             period_start = datetime.fromtimestamp(
                 int(start_elem.text), tz=timezone.utc
-            ).replace(tzinfo=_PACIFIC)
+            ).replace(tzinfo=_PACIFIC).astimezone(timezone.utc)
         if dur_elem is not None and dur_elem.text:
             period_duration = int(dur_elem.text)
     return GreenButtonSummary(

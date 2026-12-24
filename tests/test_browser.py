@@ -1,14 +1,9 @@
 """Tests for the SoCal Gas browser authentication module."""
 import asyncio
-import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-# Mock homeassistant modules before importing
-sys.modules.setdefault("homeassistant", MagicMock())
-sys.modules.setdefault("homeassistant.config_entries", MagicMock())
-sys.modules.setdefault("homeassistant.core", MagicMock())
 
 from custom_components.socalgas.api import (  # noqa: E402
     SoCalGasAuthError,
@@ -76,7 +71,7 @@ class TestBrowserAuthenticate:
 
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
-            token, account = asyncio.get_event_loop().run_until_complete(
+            token, account = asyncio.run(
                 browser_authenticate("http://browserless:3000", "user@test.com", "pass")
             )
 
@@ -92,7 +87,7 @@ class TestBrowserAuthenticate:
 
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
-            token, account = asyncio.get_event_loop().run_until_complete(
+            token, account = asyncio.run(
                 browser_authenticate("http://browserless:3000", "user@test.com", "pass")
             )
 
@@ -110,7 +105,7 @@ class TestBrowserAuthenticate:
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
             with pytest.raises(SoCalGasAuthError, match="Login failed"):
-                asyncio.get_event_loop().run_until_complete(
+                asyncio.run(
                     browser_authenticate("http://browserless:3000", "user@test.com", "wrong")
                 )
 
@@ -125,7 +120,7 @@ class TestBrowserAuthenticate:
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
             with pytest.raises(SoCalGasConnectionError, match="error page"):
-                asyncio.get_event_loop().run_until_complete(
+                asyncio.run(
                     browser_authenticate("http://browserless:3000", "user@test.com", "pass")
                 )
 
@@ -138,7 +133,7 @@ class TestBrowserAuthenticate:
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
             with pytest.raises(SoCalGasConnectionError, match="Browserless error"):
-                asyncio.get_event_loop().run_until_complete(
+                asyncio.run(
                     browser_authenticate("http://browserless:3000", "user@test.com", "pass")
                 )
 
@@ -158,7 +153,7 @@ class TestBrowserAuthenticate:
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
             with pytest.raises(SoCalGasConnectionError, match="Cannot connect to Browserless"):
-                asyncio.get_event_loop().run_until_complete(
+                asyncio.run(
                     browser_authenticate("http://browserless:3000", "user@test.com", "pass")
                 )
 
@@ -172,7 +167,7 @@ class TestBrowserAuthenticate:
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
             with pytest.raises(SoCalGasAuthError, match="Could not capture AccessToken"):
-                asyncio.get_event_loop().run_until_complete(
+                asyncio.run(
                     browser_authenticate("http://browserless:3000", "user@test.com", "pass")
                 )
 
@@ -186,7 +181,7 @@ class TestBrowserAuthenticate:
 
         with patch("custom_components.socalgas.browser.aiohttp.ClientSession",
                    return_value=mock_session):
-            asyncio.get_event_loop().run_until_complete(
+            asyncio.run(
                 browser_authenticate("http://browserless:3000", "user@test.com", "mypass")
             )
 

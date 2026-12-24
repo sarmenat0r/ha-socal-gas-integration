@@ -1,0 +1,357 @@
+"""Automatic updates: setup, errors and notifications. No test contacts SoCal Gas."""
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
+import pytest
+from homeassistant.components.persistent_notification import (
+    _async_get_or_create_notifications,
+)
+from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntryState
+from homeassistant.data_entry_flow import FlowResultType
+
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+from custom_components.socalgas.api import SoCalGasAuthError, SoCalGasConnectionError
+from custom_components.socalgas.browser import _LOGIN_JS
+from custom_components.socalgas.const import DOMAIN
+from custom_components.socalgas.green_button_parser import GreenButtonReading
+from custom_components.socalgas.statistics import async_merge_and_import
+
+BAD_PASSWORD = (
+    "Login failed — page did not redirect. Check your username and password."
+)
+LEAKY = "Cannot connect to Browserless at http://browserless:3000?token=s3cr3t: refused"
+USAGE = "socalgas:gas_consumption_home"
+
+
+def recent_rows():
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return [(midnight - timedelta(days=3, hours=h), 10, 20) for h in range(3)]
+
+
+async def start(ha, entry):
+    entry.add_to_hass(ha)
+    await ha.config_entries.async_setup(entry.entry_id)
+    await ha.async_block_till_done(wait_background_tasks=True)
+
+
+def reauth_flows(ha):
+    return [
+        f for f in ha.config_entries.flow.async_progress()
+        if f["context"]["source"] == SOURCE_REAUTH
+    ]
+
+
+def notifications(ha):
+    return [n["message"] for n in _async_get_or_create_notifications(ha).values()]
+
+
+async def redownload(ha, entry, days_ago=(5, 0)):
+    flow = await ha.config_entries.options.async_init(entry.entry_id)
+    flow = await ha.config_entries.options.async_configure(
+        flow["flow_id"], {"next_step_id": "redownload"}
+    )
+    today = datetime.now().date()
+    flow = await ha.config_entries.options.async_configure(
+        flow["flow_id"],
+        {
+            "start_date": (today - timedelta(days=days_ago[0])).isoformat(),
+            "end_date": (today - timedelta(days=days_ago[1])).isoformat(),
+        },
+    )
+    assert flow["reason"] == "redownload_started"
+    await ha.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_setup_does_not_wait_for_the_import(ha, fake_api, account_entry):
+    gate = asyncio.Event()
+    api = fake_api(rows=recent_rows(), gate=gate)
+    entry = account_entry()
+    entry.add_to_hass(ha)
+    try:
+        async with asyncio.timeout(2):
+            await ha.config_entries.async_setup(entry.entry_id)
+        assert entry.state is ConfigEntryState.LOADED
+    finally:
+        gate.set()
+        await ha.async_block_till_done(wait_background_tasks=True)
+    assert api.logins == 1
+
+
+async def test_first_import_logs_in_once_and_stores_data(
+    ha, fake_api, account_entry, read_stats
+):
+    api = fake_api(rows=recent_rows())
+    entry = account_entry()
+    await start(ha, entry)
+    assert [s for _, _, s in await read_stats(USAGE)] == [10.0, 20.0, 30.0]
+    assert entry.data["initial_import_done"] is True
+    # Saving the "done" flag must not reload the entry and log in again.
+    assert api.logins == 1
+
+
+async def test_empty_first_import_is_tried_again_later(ha, fake_api, account_entry):
+    fake_api(rows=[])
+    entry = account_entry()
+    await start(ha, entry)
+    assert not entry.data.get("initial_import_done")
+
+
+async def test_changing_the_interval_takes_effect(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    entry = account_entry()
+    await start(ha, entry)
+    flow = await ha.config_entries.options.async_init(entry.entry_id)
+    flow = await ha.config_entries.options.async_configure(
+        flow["flow_id"], {"next_step_id": "settings"}
+    )
+    await ha.config_entries.options.async_configure(
+        flow["flow_id"], {"refresh_interval_hours": 48}
+    )
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert ha.data[DOMAIN][entry.entry_id].update_interval == timedelta(hours=48)
+
+
+async def test_rejected_password_asks_for_a_new_one(ha, fake_api, account_entry):
+    # The login script is the only source of this message; keep them in step.
+    assert BAD_PASSWORD in _LOGIN_JS
+    fake_api(auth_error=SoCalGasAuthError(BAD_PASSWORD))
+    await start(ha, account_entry())
+    assert len(reauth_flows(ha)) == 1
+
+
+async def test_rejected_password_is_not_tried_again(ha, fake_api, account_entry):
+    api = fake_api(auth_error=SoCalGasAuthError(BAD_PASSWORD))
+    await start(ha, account_entry())
+    async_fire_time_changed(ha, dt_util.utcnow() + timedelta(hours=25))
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert api.logins == 1
+
+
+async def test_connection_failure_is_retried_next_cycle(ha, fake_api, account_entry):
+    api = fake_api(auth_error=SoCalGasConnectionError("site down"))
+    await start(ha, account_entry())
+    async_fire_time_changed(ha, dt_util.utcnow() + timedelta(hours=25))
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert api.logins == 2
+
+
+async def test_entering_a_new_password_resumes_imports(
+    ha, fake_api, account_entry, read_stats
+):
+    api = fake_api(rows=recent_rows(), auth_error=SoCalGasAuthError(BAD_PASSWORD))
+    entry = account_entry()
+    await start(ha, entry)
+    api.auth_error = None
+    (flow,) = reauth_flows(ha)
+    result = await ha.config_entries.flow.async_configure(
+        flow["flow_id"],
+        {"username": "user@example.com", "password": "new-fake-password"},
+    )
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["password"] == "new-fake-password"
+    assert len(await read_stats(USAGE)) == 3
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        {"auth_error": SoCalGasConnectionError("site down")},
+        {"auth_error": SoCalGasAuthError("Could not capture AccessToken from browser session.")},
+        {"download_error": SoCalGasAuthError("AccessToken expired")},
+    ],
+)
+async def test_other_failures_do_not_ask_for_a_password(ha, fake_api, account_entry, errors):
+    fake_api(**errors)
+    await start(ha, account_entry())
+    assert reauth_flows(ha) == []
+
+
+async def test_failed_first_import_is_reported(ha, fake_api, account_entry):
+    fake_api(auth_error=SoCalGasConnectionError("site down"))
+    await start(ha, account_entry())
+    assert any("site down" in m for m in notifications(ha))
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        {"auth_error": SoCalGasConnectionError("site down")},
+        {"download_error": SoCalGasConnectionError("site down")},
+    ],
+)
+async def test_failed_redownload_is_reported(ha, fake_api, account_entry, errors):
+    api = fake_api(rows=recent_rows())
+    entry = account_entry(initial_import_done=True)
+    await start(ha, entry)
+    for name, value in errors.items():
+        setattr(api, name, value)
+    await redownload(ha, entry)
+    assert any("site down" in m for m in notifications(ha))
+
+
+async def test_successful_redownload_leaves_no_notification(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    entry = account_entry(initial_import_done=True)
+    await start(ha, entry)
+    await redownload(ha, entry)
+    assert notifications(ha) == []
+
+
+async def test_browserless_token_stays_out_of_logs_and_notifications(
+    ha, fake_api, account_entry, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    fake_api(auth_error=SoCalGasConnectionError(LEAKY))
+    entry = account_entry()
+    await start(ha, entry)
+    await redownload(ha, entry)
+    assert "Cannot connect to Browserless" in caplog.text
+    assert "s3cr3t" not in caplog.text
+    assert "s3cr3t" not in " ".join(notifications(ha))
+
+
+async def credentials_flow(ha):
+    flow = await ha.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    flow = await ha.config_entries.flow.async_configure(
+        flow["flow_id"], {"next_step_id": "credentials"}
+    )
+    return await ha.config_entries.flow.async_configure(
+        flow["flow_id"],
+        {
+            "username": "user@example.com",
+            "password": "not-a-real-password",
+            "browserless_url": "http://browserless:3000?token=s3cr3t",
+        },
+    )
+
+
+async def test_token_stays_out_of_logs_during_setup(ha, fake_api, caplog):
+    fake_api(auth_error=SoCalGasConnectionError(LEAKY))
+    result = await credentials_flow(ha)
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert "Cannot connect to Browserless" in caplog.text
+    assert "s3cr3t" not in caplog.text
+
+
+async def test_same_account_cannot_be_added_twice(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    account_entry().add_to_hass(ha)
+    result = await credentials_flow(ha)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_password_prompt_keeps_the_browserless_address(ha, fake_api, account_entry):
+    address = "http://10.0.0.5:3000?token=abc"
+    api = fake_api(auth_error=SoCalGasAuthError(BAD_PASSWORD))
+    entry = account_entry(browserless_url=address)
+    await start(ha, entry)
+    api.auth_error = None
+    (flow,) = reauth_flows(ha)
+    form = await ha.config_entries.flow.async_configure(flow["flow_id"])
+    # The form's own defaults are what the user submits after retyping a password.
+    submitted = form["data_schema"](
+        {"username": "user@example.com", "password": "new-fake-password"}
+    )
+    await ha.config_entries.flow.async_configure(flow["flow_id"], submitted)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert entry.data["browserless_url"] == address
+
+
+async def test_single_day_redownload_covers_that_day(ha, fake_api, account_entry):
+    api = fake_api(rows=recent_rows())
+    entry = account_entry(initial_import_done=True)
+    await start(ha, entry)
+    api.downloads.clear()
+    await redownload(ha, entry, days_ago=(3, 3))
+    day = datetime.now().date() - timedelta(days=3)
+    ((first, last),) = api.downloads
+    assert first.date() < last.date()
+    assert first.date() <= day <= last.date()
+
+
+async def test_crash_during_first_import_is_reported(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    with patch(
+        "custom_components.socalgas.statistics.async_import_to_ha",
+        side_effect=RuntimeError("database is locked"),
+    ):
+        await start(ha, account_entry())
+    (message,) = notifications(ha)
+    assert "database is locked" in message
+
+
+async def test_crash_during_redownload_is_reported(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    entry = account_entry(initial_import_done=True)
+    await start(ha, entry)
+    with patch(
+        "custom_components.socalgas.statistics.async_import_to_ha",
+        side_effect=RuntimeError("database is locked"),
+    ):
+        await redownload(ha, entry)
+    (message,) = notifications(ha)
+    assert "database is locked" in message
+
+
+async def test_unloading_mid_download_clears_the_progress_message(
+    ha, fake_api, account_entry
+):
+    api = fake_api(rows=recent_rows())
+    downloading = asyncio.Event()
+
+    async def hang(start_date, end_date):
+        downloading.set()
+        await asyncio.Event().wait()
+
+    api.download_green_button = hang
+    entry = account_entry()
+    entry.add_to_hass(ha)
+    await ha.config_entries.async_setup(entry.entry_id)
+    async with asyncio.timeout(2):
+        await downloading.wait()
+    assert notifications(ha)
+    await ha.config_entries.async_unload(entry.entry_id)
+    await ha.async_block_till_done()
+    assert notifications(ha) == []
+
+
+async def test_long_outage_is_filled_in(ha, fake_api, account_entry, read_stats):
+    last_hour = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(days=60)
+    await async_merge_and_import(
+        ha,
+        [GreenButtonReading(last_hour, 3600, 0.1, 0.2)],
+        "home",
+    )
+    await read_stats(USAGE)
+    api = fake_api(rows=recent_rows())
+    with patch("custom_components.socalgas.coordinator.CHUNK_PAUSE_SECONDS", 0):
+        await start(ha, account_entry(initial_import_done=True))
+    assert api.downloads[0][0] <= last_hour
+    assert api.downloads[-1][1].date() == dt_util.utcnow().date()
+    # No gap between consecutive requests, and none longer than the API allows.
+    for (_, end), (begin, _) in zip(api.downloads, api.downloads[1:], strict=False):
+        assert begin == end
+    assert all(end - begin <= timedelta(days=30) for begin, end in api.downloads)
+
+
+async def test_download_skips_hours_not_published_yet(
+    ha, fake_api, account_entry, read_stats
+):
+    rows = recent_rows()
+    fake_api(rows=[*rows, (rows[0][0] + timedelta(hours=5), 0, 0)])
+    await start(ha, account_entry())
+    assert len(await read_stats(USAGE)) == len(rows)
+
+
+async def test_download_with_only_placeholders_counts_as_empty(ha, fake_api, account_entry):
+    fake_api(rows=[(t, 0, 0) for t, _, _ in recent_rows()])
+    entry = account_entry()
+    await start(ha, entry)
+    assert notifications(ha) == []
+    assert not entry.data.get("initial_import_done")

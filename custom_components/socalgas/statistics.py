@@ -1,15 +1,19 @@
 """Statistics import utilities for SoCal Gas integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from homeassistant.core import HomeAssistant
+from homeassistant.util import slugify
 
 from .green_button_parser import GreenButtonReading
 
 _LOGGER = logging.getLogger(__name__)
+
+_IMPORT_LOCK = "socalgas_import_lock"
 
 
 @dataclass
@@ -20,6 +24,14 @@ class StatisticEntry:
     usage_sum: float  # cumulative ft³
     cost_state: float  # dollars this hour
     cost_sum: float  # cumulative dollars
+
+
+def account_slug(account_name: str) -> str:
+    """Return the part of the statistic IDs that identifies this account.
+
+    HA only accepts lowercase letters, digits and single underscores here.
+    """
+    return slugify(account_name)
 
 
 def readings_to_hourly_statistics(
@@ -82,18 +94,24 @@ async def async_get_prior_sums(
     usage_id = f"{DOMAIN}:gas_consumption_{name_slug}"
     cost_id = f"{DOMAIN}:gas_cost_{name_slug}"
 
-    query_start = before - timedelta(days=730)
-
-    result = await _get_recorder(hass).async_add_executor_job(
-        statistics_during_period,
-        hass,
-        query_start,
-        before,
-        {usage_id, cost_id},
-        "hour",
-        None,
-        {"sum"},
-    )
+    # The last month nearly always has what we need; only read the whole
+    # history when there is a longer gap.
+    for query_start in (
+        before - timedelta(days=30),
+        datetime.fromtimestamp(0, tz=timezone.utc),
+    ):
+        result = await _get_recorder(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            query_start,
+            before,
+            {usage_id, cost_id},
+            "hour",
+            None,
+            {"sum"},
+        )
+        if result.get(usage_id):
+            break
 
     usage_sum = 0.0
     cost_sum = 0.0
@@ -124,13 +142,11 @@ async def async_get_existing_states(
     usage_id = f"{DOMAIN}:gas_consumption_{name_slug}"
     cost_id = f"{DOMAIN}:gas_cost_{name_slug}"
 
-    query_end = after + timedelta(days=730)
-
     result = await _get_recorder(hass).async_add_executor_job(
         statistics_during_period,
         hass,
         after,
-        query_end,
+        None,
         {usage_id, cost_id},
         "hour",
         None,
@@ -199,6 +215,41 @@ def merge_readings_with_existing(
         )
 
     return sorted(merged.values(), key=lambda r: r.start)
+
+
+async def _async_wait_for_pending_writes(hass: HomeAssistant) -> None:
+    """Wait until everything already handed to the recorder is committed.
+
+    Recorder.async_block_till_done() is not enough: it returns at once when the
+    queue is empty, even if the last job is still being written.
+    """
+    from homeassistant.components.recorder.tasks import SynchronizeTask
+
+    done = hass.loop.create_future()
+    _get_recorder(hass).queue_task(SynchronizeTask(done))
+    await done
+
+
+async def async_merge_and_import(
+    hass: HomeAssistant, readings: list[GreenButtonReading], name_slug: str
+) -> list[StatisticEntry]:
+    """Merge readings into the stored history and import the result.
+
+    Every import goes through here. Each stored hour carries a running total,
+    so all hours after the earliest new reading are recalculated. That makes
+    imports read-then-write, so they run one at a time.
+    """
+    async with hass.data.setdefault(_IMPORT_LOCK, asyncio.Lock()):
+        await _async_wait_for_pending_writes(hass)
+        earliest = min(r.start for r in readings)
+        existing = await async_get_existing_states(hass, name_slug, earliest)
+        merged = merge_readings_with_existing(readings, existing)
+        prior_usage, prior_cost = await async_get_prior_sums(
+            hass, name_slug, merged[0].start
+        )
+        stats = readings_to_hourly_statistics(merged, prior_usage, prior_cost)
+        await async_import_to_ha(hass, stats, name_slug)
+        return stats
 
 
 async def async_import_to_ha(hass, statistics_entries: list[StatisticEntry], name_slug: str) -> None:

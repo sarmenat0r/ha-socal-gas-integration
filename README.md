@@ -1,9 +1,9 @@
 # SoCal Gas Integration for Home Assistant
 
-<img src="https://github.com/nfox/ha-socal-gas-integration/raw/main/custom_components/socalgas/logo.png" width="128" alt="SoCal Gas logo">
+<img src="https://github.com/natefox/ha-socal-gas-integration/raw/main/custom_components/socalgas/logo.png" width="128" alt="SoCal Gas logo">
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-blue?style=for-the-badge&logo=homeassistantcommunitystore&logoColor=ccc)](https://hacs.xyz)
-[![HA Version](https://img.shields.io/badge/HA-2024.1.0+-green?style=for-the-badge&logo=home-assistant&logoColor=ccc)](https://www.home-assistant.io)
+[![HA Version](https://img.shields.io/badge/HA-2025.11.0+-green?style=for-the-badge&logo=home-assistant&logoColor=ccc)](https://www.home-assistant.io)
 
 A custom Home Assistant integration that imports gas usage data from Southern California Gas Company (SoCal Gas) automatically or manually using their Green Button data export.
 
@@ -24,7 +24,7 @@ A custom Home Assistant integration that imports gas usage data from Southern Ca
 
 #### Option 1: via HACS
 
-[![Open your Home Assistant instance and add this repository to HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=nfox&repository=ha-socal-gas-integration&category=integration)
+[![Open your Home Assistant instance and add this repository to HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=natefox&repository=ha-socal-gas-integration&category=integration)
 
 1. Click the button above, or manually add this repository as a custom repository in HACS
 2. Search for "SoCal Gas" and download the integration
@@ -111,6 +111,8 @@ In the integration config, set the Browserless URL to `http://browserless:3000?t
 
 Run Browserless Chrome as a standalone Docker container and set the Browserless URL to `http://localhost:3000?token=my-secret-token` (or wherever Browserless is reachable).
 
+> **Security:** Browserless runs any code sent to it and receives your SoCal Gas password over plain HTTP. Always set a token, and don't publish its port to your network.
+
 ### Energy Dashboard Setup
 
 1. Go to **Settings** > **Dashboards** > **Energy**
@@ -152,11 +154,11 @@ Configure the automatic refresh interval (credentials mode). The default is 24 h
 When set up with credentials, the integration automatically downloads new data on a recurring schedule (default: every 24 hours).
 
 - **Initial setup**: downloads your full historical data based on the lookback period you chose
-- **Subsequent refreshes**: queries the HA recorder for the latest imported data point and fetches from there (with a 1-day overlap buffer), up to a maximum of 30 days. If HA was offline for a week, the next refresh automatically catches up.
+- **Subsequent refreshes**: queries the HA recorder for the latest imported data point and fetches from there (with a 20-day overlap, because SoCal Gas fills in costs late), up to a maximum of 730 days. If HA was offline for a while, the next refresh automatically catches up.
 - **Data is downloaded in 30-day chunks** due to SoCal Gas API limits, with a 5-second pause between chunks to avoid rate limiting. All chunks are downloaded first, then deduplicated by hour and imported as a single batch to ensure consistent cumulative sums.
 - **Duplicate data is overwritten**, not duplicated — re-importing the same date range is safe
 
-All downloads happen in the background. You can monitor progress via the **Notifications** panel (bell icon in the sidebar). Import and re-download operations use separate notifications so they don't overwrite each other. All progress is also logged to the Home Assistant log at INFO level.
+All downloads happen in the background and never delay Home Assistant's startup. You can monitor progress via the **Notifications** panel (bell icon in the sidebar), which also reports a failed first import or re-download. If SoCal Gas rejects your password, Home Assistant asks for a new one and stops retrying. Import and re-download operations use separate notifications so they don't overwrite each other. All progress is also logged to the Home Assistant log at INFO level.
 
 Only one download operation runs at a time — if you trigger a re-download while an automatic refresh is in progress, it will wait for the refresh to complete first.
 
@@ -174,7 +176,7 @@ Only one download operation runs at a time — if you trigger a re-download whil
 ### Prerequisites
 
 - Docker and Docker Compose
-- Python 3.12+ (for running tests locally)
+- Python 3.14 (for running tests locally)
 
 ### Running the Dev Environment
 
@@ -190,8 +192,14 @@ The default Browserless URL for the dev environment is `http://browserless:3000?
 
 ### Running Tests
 
+Tests run against a real Home Assistant with a recorder database. No test contacts SoCal Gas.
+
 ```bash
-python -m pytest tests/ -v
+python3.14 -m venv .venv && . .venv/bin/activate
+pip install -r requirements_test.txt
+# Align with the versions Home Assistant pins
+pip install -r requirements_test.txt -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')"
+python -m pytest
 ```
 
 ## License

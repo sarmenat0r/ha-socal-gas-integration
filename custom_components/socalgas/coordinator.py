@@ -28,23 +28,22 @@ from .const import (
     CONF_USERNAME,
     DEFAULT_REFRESH_INTERVAL_HOURS,
     DOMAIN,
+    redact,
 )
-from .green_button_parser import parse_green_button_xml
-from .statistics import (
-    async_get_existing_states,
-    async_get_prior_sums,
-    async_import_to_ha,
-    merge_readings_with_existing,
-    readings_to_hourly_statistics,
-)
+from .green_button_parser import drop_unpublished_hours, parse_green_button_xml
+from .statistics import account_slug, async_merge_and_import
 
 _LOGGER = logging.getLogger(__name__)
 
 # Green Button API returns at most ~31 days per request
 CHUNK_DAYS = 30
+CHUNK_PAUSE_SECONDS = 5  # rate-limit protection
 
 CONF_INITIAL_IMPORT_DONE = "initial_import_done"
-MAX_REFRESH_DAYS = 30
+MAX_REFRESH_DAYS = 730  # as far back as SoCal Gas data can be requested
+
+# Part of the message browser.py returns when the login form is rejected.
+LOGIN_REJECTED = "check your username and password"
 
 
 class SoCalGasCoordinator(DataUpdateCoordinator):
@@ -58,6 +57,7 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=timedelta(hours=interval_hours),
         )
@@ -70,7 +70,7 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
 
         On first run after setup, imports historical data based on
         lookback_days. On all subsequent runs (including after restarts),
-        fetches the last 3 days to catch gaps.
+        fetches from 20 days before the latest stored hour.
         """
         username = self.entry.data.get(CONF_USERNAME)
         password = self.entry.data.get(CONF_PASSWORD)
@@ -80,7 +80,14 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         browserless_url = self.entry.data.get(CONF_BROWSERLESS_URL)
 
         async with self._download_lock:
-            return await self._do_update(username, password, browserless_url)
+            try:
+                return await self._do_update(username, password, browserless_url)
+            except Exception as err:
+                # Later refreshes retry quietly, but someone is waiting for the
+                # first import.
+                if not self.entry.data.get(CONF_INITIAL_IMPORT_DONE):
+                    self._notify_failure("Import", err)
+                raise
 
     async def _do_update(self, username: str, password: str, browserless_url: str | None = None) -> dict:
         """Run the actual update (must be called under _download_lock)."""
@@ -100,8 +107,9 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                     account_info = await api.authenticate()
                     _LOGGER.info("Authentication successful")
                 except SoCalGasAuthError as err:
-                    _LOGGER.error("Authentication failed: %s", err)
-                    err_msg = str(err).lower()
+                    message = redact(err)
+                    _LOGGER.error("Authentication failed: %s", message)
+                    err_msg = message.lower()
                     if "interstitial" in err_msg or "confirm account" in err_msg:
                         async_create(
                             self.hass,
@@ -112,12 +120,16 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                             title="SoCal Gas: Action Required",
                             notification_id="socalgas_interstitial",
                         )
-                    if "invalid" in err_msg and "password" in err_msg:
-                        raise ConfigEntryAuthFailed(str(err)) from err
-                    raise UpdateFailed(str(err)) from err
+                    # "from None": the original error may contain the
+                    # Browserless token, and HA logs chained tracebacks.
+                    if LOGIN_REJECTED in err_msg:
+                        # Prompts for new credentials and stops retrying.
+                        raise ConfigEntryAuthFailed(message) from None
+                    raise UpdateFailed(message) from None
                 except SoCalGasConnectionError as err:
-                    _LOGGER.error("Connection error during auth: %s", err)
-                    raise UpdateFailed(str(err)) from err
+                    message = redact(err)
+                    _LOGGER.error("Connection error during auth: %s", message)
+                    raise UpdateFailed(message) from None
 
             end_date = datetime.now(tz=timezone.utc)
             initial_import_done = self.entry.data.get(
@@ -159,8 +171,9 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                 api, start_date, end_date
             )
 
-            # Persist the initial import flag
-            if not initial_import_done:
+            # Persist the initial import flag, unless there was nothing to
+            # import, in which case the full lookback is tried again.
+            if not initial_import_done and total_readings:
                 self.hass.config_entries.async_update_entry(
                     self.entry,
                     data={
@@ -178,11 +191,21 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
 
     def _name_slug(self) -> str:
         """Return the name slug for this entry."""
-        return (
-            self.entry.data.get("account_name", "home")
-            .lower()
-            .replace(" ", "_")
+        return account_slug(self.entry.data.get("account_name", "home"))
+
+    def _notify_failure(self, label: str, err: Exception) -> None:
+        """Tell the user that a download they are waiting for failed."""
+        async_create(
+            self.hass,
+            f"{label} failed: {redact(err)}",
+            title=f"SoCal Gas {label}",
+            notification_id=self._notification_id(label),
         )
+
+    def _notification_id(self, label: str) -> str:
+        """Return the ID shared by progress and failure notifications."""
+        label_slug = label.lower().replace(" ", "_")
+        return f"{DOMAIN}_{label_slug}_{self._name_slug()}"
 
     async def _get_latest_statistic_time(self) -> datetime | None:
         """Query HA recorder for the latest statistic timestamp."""
@@ -227,8 +250,16 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                 await self._download_range(
                     api, start_date, end_date, label="Re-download",
                 )
-            except (SoCalGasAuthError, SoCalGasConnectionError) as err:
-                _LOGGER.error("Redownload failed: %s", err)
+            except (
+                SoCalGasAuthError,
+                SoCalGasConnectionError,
+                UpdateFailed,
+            ) as err:
+                _LOGGER.error("Redownload failed: %s", redact(err))
+                self._notify_failure("Re-download", err)
+            except Exception as err:
+                _LOGGER.exception("Unexpected error during redownload")
+                self._notify_failure("Re-download", err)
             finally:
                 await api.close()
 
@@ -238,6 +269,22 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         start_date: datetime,
         end_date: datetime,
         label: str = "Import",
+    ) -> int:
+        """Download and import a range, then clear its progress notification.
+
+        The notification goes away however this ends, including cancellation.
+        """
+        try:
+            return await self._download_and_import(api, start_date, end_date, label)
+        finally:
+            async_dismiss(self.hass, self._notification_id(label))
+
+    async def _download_and_import(
+        self,
+        api: SoCalGasAPI,
+        start_date: datetime,
+        end_date: datetime,
+        label: str,
     ) -> int:
         """Download and import data in chunks. Returns total readings.
 
@@ -253,8 +300,7 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         total_days = (end_date - start_date).days
         total_chunks = max(1, (total_days + CHUNK_DAYS - 1) // CHUNK_DAYS)
         chunk_num = 0
-        label_slug = label.lower().replace(" ", "_")
-        notification_id = f"{DOMAIN}_{label_slug}_{name_slug}"
+        notification_id = self._notification_id(label)
 
         # Phase 1: Download all chunks, collecting raw readings
         all_readings = []
@@ -281,18 +327,15 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                 zip_bytes = await api.download_green_button(
                     chunk_start, chunk_end
                 )
-            except SoCalGasAuthError as err:
-                async_dismiss(self.hass, notification_id)
-                raise ConfigEntryAuthFailed(str(err)) from err
-            except SoCalGasConnectionError as err:
-                async_dismiss(self.hass, notification_id)
+            except (SoCalGasAuthError, SoCalGasConnectionError) as err:
+                # An auth error here means the token expired, not that the
+                # password is wrong, so the next refresh simply logs in again.
                 raise UpdateFailed(str(err)) from err
 
             try:
                 xml_content = self._extract_xml_from_zip(zip_bytes)
                 readings, summary = parse_green_button_xml(xml_content)
             except Exception as err:
-                async_dismiss(self.hass, notification_id)
                 raise UpdateFailed(
                     f"Failed to parse downloaded data: {err}"
                 ) from err
@@ -315,72 +358,47 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
 
             # Rate-limit protection: pause between chunks (not after last)
             if chunk_start < end_date:
-                _LOGGER.info("Sleeping 5s between chunks (rate-limit protection)")
-                await asyncio.sleep(5)
+                await asyncio.sleep(CHUNK_PAUSE_SECONDS)
 
         # Phase 2: Deduplicate downloaded readings by hour
-        if not all_readings:
-            async_dismiss(self.hass, notification_id)
-            _LOGGER.info("No readings in downloaded data")
-            return 0
-
         hour_map: dict[datetime, object] = {}
         for r in all_readings:
             key = r.start.replace(minute=0, second=0, microsecond=0)
             hour_map[key] = r
-        unique_readings = sorted(hour_map.values(), key=lambda r: r.start)
+        unique_readings = drop_unpublished_hours(
+            sorted(hour_map.values(), key=lambda r: r.start)
+        )
+        if not unique_readings:
+            _LOGGER.info("No readings in downloaded data")
+            return 0
 
-        dupes = len(all_readings) - len(unique_readings)
+        dupes = len(all_readings) - len(hour_map)
         if dupes > 0:
             _LOGGER.info(
                 "Deduplicated %d overlapping readings (kept %d unique)",
-                dupes, len(unique_readings),
+                dupes, len(hour_map),
             )
 
-        # Phase 3: Merge with existing data.
-        # Query all existing statistics from the earliest new reading
-        # onward. New readings take priority; existing hours that are
-        # NOT in the download are kept so their sums stay consistent.
-        earliest = unique_readings[0].start
-        existing = await async_get_existing_states(
-            self.hass, name_slug, earliest
-        )
-        merged = merge_readings_with_existing(unique_readings, existing)
-
-
-        # Phase 4: Compute cumulative sums and import
-        running_usage_sum, running_cost_sum = await async_get_prior_sums(
-            self.hass, name_slug, merged[0].start
-        )
-        _LOGGER.info(
-            "Starting sums before %s: usage=%.2f ft³, cost=$%.4f",
-            merged[0].start.date(), running_usage_sum, running_cost_sum,
-        )
-
+        # Phase 3: Merge with existing data, recompute sums and import
         async_create(
             self.hass,
-            f"Importing {len(merged)} readings...",
+            f"Importing {len(unique_readings)} readings...",
             title=f"SoCal Gas {label}",
             notification_id=notification_id,
         )
-
-        stats = readings_to_hourly_statistics(
-            merged, running_usage_sum, running_cost_sum
-        )
-        await async_import_to_ha(self.hass, stats, name_slug)
+        stats = await async_merge_and_import(self.hass, unique_readings, name_slug)
 
         _LOGGER.info(
             "Final sums: usage=%.2f ft³, cost=$%.4f",
             stats[-1].usage_sum, stats[-1].cost_sum,
         )
 
-        async_dismiss(self.hass, notification_id)
         _LOGGER.info(
             "%s complete: %d new readings + %d existing merged (%s to %s)",
             label, len(unique_readings),
-            len(merged) - len(unique_readings),
-            merged[0].start.date(),
-            merged[-1].start.date(),
+            len(stats) - len(unique_readings),
+            stats[0].start.date(),
+            stats[-1].start.date(),
         )
 
         return len(unique_readings)
