@@ -70,7 +70,7 @@ When adding the integration, you'll see three setup methods:
 
 **Use a cookie from a logged-in browser (Automated)**
 
-This needs no Browserless Chrome, but SoCal Gas decides how long the session lasts. When it expires, Home Assistant asks you for a new cookie.
+This needs no Browserless Chrome, but SoCal Gas decides how long the session lasts. The integration contacts the site about every 10 minutes to keep it from going idle. When it expires, Home Assistant asks you for a new cookie.
 
 1. Log in at [myaccount.socalgas.com](https://myaccount.socalgas.com) in a desktop browser
 2. Press F12, open the **Network** tab and reload the page

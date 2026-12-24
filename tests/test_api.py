@@ -12,6 +12,7 @@ from custom_components.socalgas.api import (  # noqa: E402
     ACCOUNT_LIST_URL,
     TOKEN_HANDOFF_URL,
     AccountInfo,
+    SessionState,
     SoCalGasAPI,
     SoCalGasAuthError,
     SoCalGasConnectionError,
@@ -136,6 +137,8 @@ class FakeResponse:
         return self._body
 
     async def text(self):
+        if isinstance(self._body, Exception):
+            raise self._body
         return str(self._body)
 
 
@@ -370,3 +373,53 @@ def test_download_sends_a_ten_digit_service_location(meter, location):
     sent = session.post.call_args.kwargs["json"]["CustomAttribute"]
     assert sent["ServiceLocationId"] == location
     assert sent["GnnId"] == str(meter.get("GnnId", ""))
+
+
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (FakeResponse(200, '{"user": {"firstName": "PAT"}}'), SessionState.ALIVE),
+        (FakeResponse(200, '{"code": "NO_SESSION"}'), SessionState.ENDED),
+        (FakeResponse(401, "{}"), SessionState.ENDED),
+        (
+            FakeResponse(200, "<html>", "https://myaccount.socalgas.com/ui/login"),
+            SessionState.ENDED,
+        ),
+        (
+            FakeResponse(200, "<html>", "https://myaccount.socalgas.com/ui/error"),
+            SessionState.UNKNOWN,
+        ),
+        (FakeResponse(403, "{}"), SessionState.UNKNOWN),
+        (FakeResponse(429, ""), SessionState.UNKNOWN),
+        (FakeResponse(503, ""), SessionState.UNKNOWN),
+        (FakeResponse(200, TimeoutError()), SessionState.UNKNOWN),
+    ],
+)
+def test_session_check(caplog, answer, state):
+    """Cookies are only kept from a live session, and no details are logged."""
+    caplog.set_level("DEBUG")
+    answer.cookies = SimpleCookie("sid=new; Domain=socalgas.com; Path=/")
+
+    async def run():
+        api = SoCalGasAPI(cookie="sid=old; other=1")
+        session = await api._ensure_session()
+
+        def post(url, **kwargs):
+            sent = session.cookie_jar.filter_cookies(URL(url))
+            assert {k: c.value for k, c in sent.items()} == {"sid": "old", "other": "1"}
+            session.cookie_jar.update_cookies(answer.cookies, URL(url))
+            return answer
+
+        try:
+            with patch.object(session, "post", post):
+                return await api.refresh_session(), api.cookie
+        finally:
+            await api.close()
+
+    check, cookie = asyncio.run(run())
+    assert check.state is state
+    assert check.detail
+    kept = {"sid=new", "other=1"} if state is SessionState.ALIVE else {"sid=old", "other=1"}
+    assert set(cookie.split("; ")) == kept
+    for secret in ("PAT", "sid=", "NO_SESSION"):
+        assert secret not in caplog.text + check.detail

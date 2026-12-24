@@ -6,7 +6,12 @@ import io
 import zipfile
 from datetime import datetime, timezone
 
-from custom_components.socalgas.api import AccountInfo, SoCalGasConnectionError
+from custom_components.socalgas.api import (
+    AccountInfo,
+    SessionCheck,
+    SessionState,
+    SoCalGasConnectionError,
+)
 
 ACCOUNT = AccountInfo(
     account_number="1234567890",
@@ -56,6 +61,9 @@ class FakeAPI:
         self.cookie = None
         self.logins = 0
         self.closes = 0
+        self.session_state = SessionState.ALIVE
+        self.refreshed_with: list[str] = []
+        self._was_refresh = False
         self.downloads: list[tuple[datetime, datetime]] = []
         self.account_info = ACCOUNT
 
@@ -84,5 +92,16 @@ class FakeAPI:
             raise SoCalGasConnectionError("Server disconnected")
         return green_button_zip(self.rows)
 
+    async def refresh_session(self):
+        self.refreshed_with.append(self.cookie)
+        self._was_refresh = True
+        if self.session_state is SessionState.ALIVE and self.updated_cookie:
+            self.cookie = self.updated_cookie
+        return SessionCheck(self.session_state, "status 401, /api")
+
     async def close(self):
+        # A refresh has its own client, though this fake stands in for them all
+        if self._was_refresh:
+            self._was_refresh = False
+            return
         self.closes += 1

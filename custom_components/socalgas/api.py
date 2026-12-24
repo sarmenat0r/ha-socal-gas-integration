@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from http.cookies import CookieError
+from typing import NamedTuple
 
 import aiohttp
 from yarl import URL
@@ -24,6 +27,9 @@ MYACCOUNT_BASE = "https://myaccount.socalgas.com"
 TOKEN_HANDOFF_URL = (
     f"{MYACCOUNT_BASE}/api/v1/web-user/authentication/initialize-ways-to-save"
 )
+SESSION_REFRESH_URL = (
+    f"{MYACCOUNT_BASE}/api/v1/web-user/authentication/validate-and-refresh-session"
+)
 # Cookie whose value SmartCMobile accepts as the AccessToken
 TOKEN_COOKIE = "WTS_SSO"
 
@@ -38,6 +44,7 @@ MYACCOUNT_HEADERS = {
 }
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=120)
+REFRESH_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 SMARTCMOBILE_HEADERS = {
     "PortalType": "R",
@@ -70,6 +77,21 @@ class SoCalGasSessionExpired(SoCalGasAuthError):
 
 class SoCalGasConnectionError(Exception):
     """Raised when a connection error occurs."""
+
+
+class SessionState(Enum):
+    """What a session check found."""
+
+    ALIVE = "alive"
+    ENDED = "ended"
+    UNKNOWN = "unknown"
+
+
+class SessionCheck(NamedTuple):
+    """The result of a session check, with a description that is safe to log."""
+
+    state: SessionState
+    detail: str
 
 
 @dataclass
@@ -105,7 +127,8 @@ class SoCalGasAPI:
         self._external_session = session is not None
         self._session = session
         self._browserless_url = browserless_url
-        self._cookie = cookie
+        # The Cookie header for the next login, as last updated by the site
+        self.cookie = cookie
         self._access_token: str | None = None
         self._account_info: AccountInfo | None = None
 
@@ -113,11 +136,6 @@ class SoCalGasAPI:
     def account_info(self) -> AccountInfo | None:
         """Return discovered account info."""
         return self._account_info
-
-    @property
-    def cookie(self) -> str | None:
-        """Return the Cookie header for the next login, as last updated by the site."""
-        return self._cookie
 
     def import_cookie_header(self, session: aiohttp.ClientSession, header: str) -> int:
         """Load a browser 'Cookie:' header (name=v; name2=v2) for myaccount.socalgas.com.
@@ -161,6 +179,65 @@ class SoCalGasAPI:
                 return cookie.value
         return None
 
+    @staticmethod
+    def _updated_cookies(resp: aiohttp.ClientResponse) -> dict[str, str]:
+        """Return the cookies myaccount.socalgas.com set, including in redirects."""
+        return {
+            name: cookie.value
+            for hop in (*resp.history, resp)
+            if hop.url.host == URL(MYACCOUNT_BASE).host
+            for name, cookie in hop.cookies.items()
+            if cookie.value
+        }
+
+    def _keep_cookies(
+        self, session: aiohttp.ClientSession, updated: dict[str, str]
+    ) -> None:
+        """Update the Cookie header for the next login."""
+        # A cookie the site updates for all of socalgas.com would otherwise
+        # lose to the pasted one, which was stored for this host only.
+        session.cookie_jar.update_cookies(updated, URL(MYACCOUNT_BASE))
+        self.cookie = "; ".join(
+            f"{name}={cookie.value}"
+            for name, cookie in session.cookie_jar.filter_cookies(
+                URL(MYACCOUNT_BASE)
+            ).items()
+            if name != TOKEN_COOKIE
+        )
+
+    async def refresh_session(self) -> SessionCheck:
+        """Tell the site that the browser session is still in use.
+
+        The answer holds personal details, so only its outline may be logged.
+        """
+        session = await self._ensure_session()
+        self.import_cookie_header(session, self.cookie or "")
+        try:
+            async with session.post(
+                SESSION_REFRESH_URL, headers=MYACCOUNT_HEADERS, timeout=REFRESH_TIMEOUT
+            ) as resp:
+                status, path = resp.status, resp.url.path
+                body = await resp.text()
+                updated = self._updated_cookies(resp)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            return SessionCheck(SessionState.UNKNOWN, _reason(err))
+
+        detail = f"status {status}, {path}"
+        if status == 401 or "/login" in path:
+            return SessionCheck(SessionState.ENDED, detail)
+        if status != 200:
+            return SessionCheck(SessionState.UNKNOWN, detail)
+        if "firstName" in body:
+            self._keep_cookies(session, updated)
+            _LOGGER.debug("Session refreshed; updated cookies: %s", sorted(updated))
+            return SessionCheck(SessionState.ALIVE, detail)
+        try:
+            outline = _outline(json.loads(body))
+        except ValueError:
+            # A page rather than data, such as an error page
+            return SessionCheck(SessionState.UNKNOWN, f"{detail}, not JSON")
+        return SessionCheck(SessionState.ENDED, f"{detail}, {outline}")
+
     async def _get_access_token(self, session: aiohttp.ClientSession) -> str:
         """Exchange the myaccount session for a SmartCMobile AccessToken."""
         # Remove any pasted token so the site issues a fresh one. There is no
@@ -172,29 +249,14 @@ class SoCalGasAPI:
             ) as resp:
                 status = resp.status
                 landed_on = resp.url.path
-                updated = {
-                    name: cookie.value
-                    for hop in (*resp.history, resp)
-                    if hop.url.host == URL(MYACCOUNT_BASE).host
-                    for name, cookie in hop.cookies.items()
-                    if cookie.value
-                }
+                updated = self._updated_cookies(resp)
         except (aiohttp.ClientError, TimeoutError) as err:
             raise SoCalGasConnectionError(
                 f"Token handoff error: {_reason(err)}"
             ) from err
 
         if issued := self._token_cookie(session):
-            # A cookie the site updates for all of socalgas.com would otherwise
-            # lose to the pasted one, which was stored for this host only.
-            session.cookie_jar.update_cookies(updated, URL(MYACCOUNT_BASE))
-            self._cookie = "; ".join(
-                f"{name}={cookie.value}"
-                for name, cookie in session.cookie_jar.filter_cookies(
-                    URL(MYACCOUNT_BASE)
-                ).items()
-                if name != TOKEN_COOKIE
-            )
+            self._keep_cookies(session, updated)
             return issued
         if status == 401 or "/login" in landed_on:
             raise SoCalGasSessionExpired(
@@ -249,8 +311,8 @@ class SoCalGasAPI:
         Chrome to handle the socalgas.com login (which requires
         client-side JavaScript).
         """
-        if self._cookie:
-            return await self.authenticate_with_cookies(self._cookie)
+        if self.cookie:
+            return await self.authenticate_with_cookies(self.cookie)
 
         from .browser import browser_authenticate
 

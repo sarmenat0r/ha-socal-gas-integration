@@ -24,6 +24,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
+from homeassistant.util import dt as dt_util
 
 from .api import SoCalGasAPI, SoCalGasAuthError, SoCalGasConnectionError
 from .const import (
@@ -35,6 +36,8 @@ from .const import (
     CONF_METER_NUMBER,
     CONF_PASSWORD,
     CONF_REFRESH_INTERVAL_HOURS,
+    CONF_SESSION_LAST_OK,
+    CONF_SESSION_STARTED,
     CONF_UPLOADED_FILE,
     CONF_USERNAME,
     DEFAULT_BROWSERLESS_URL,
@@ -76,6 +79,16 @@ STEP_UPLOAD_SCHEMA = vol.Schema(
         ),
     }
 )
+
+
+def _cookie_login(cookie: str) -> dict[str, str]:
+    """Return the entry data for a cookie whose session was just used."""
+    now = dt_util.utcnow().isoformat()
+    return {
+        CONF_COOKIE: cookie,
+        CONF_SESSION_STARTED: now,
+        CONF_SESSION_LAST_OK: now,
+    }
 
 
 class _WrongAccount(Exception):
@@ -285,7 +298,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._api = None
 
             if self._cookie:
-                login = {CONF_COOKIE: self._cookie}
+                login = _cookie_login(self._cookie)
             else:
                 login = {
                     CONF_USERNAME: self._username,
@@ -404,7 +417,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             raise
 
         if api.cookie:
-            login = {**login, CONF_COOKIE: api.cookie}
+            login = {**login, **_cookie_login(api.cookie)}
         # The reloaded entry picks this up instead of logging in again. It may
         # start downloading at once, so only the entry may close it from here on.
         self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[

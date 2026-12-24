@@ -22,6 +22,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import (
     AccountInfo,
+    SessionCheck,
     SoCalGasAPI,
     SoCalGasAuthError,
     SoCalGasConnectionError,
@@ -81,6 +82,10 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self._api: SoCalGasAPI | None = None
         self._download_lock = asyncio.Lock()
+        # Held while the site may be replacing the saved cookies. Taken inside
+        # the download lock, never around it: a long download would otherwise
+        # hold up the keep-alive.
+        self._cookie_lock = asyncio.Lock()
 
     def _logged_in_clients(self) -> dict[str, SoCalGasAPI]:
         """Return the clients config flows have left for a first refresh."""
@@ -114,15 +119,34 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
 
     async def _log_in(self, api: SoCalGasAPI) -> AccountInfo:
         """Log in, keeping any cookies the site updates for the next login."""
-        used = self.entry.data.get(CONF_COOKIE)
-        try:
-            return await api.authenticate()
-        finally:
-            # Unless a new cookie was entered in the meantime.
-            if used and api.cookie and self.entry.data.get(CONF_COOKIE) == used:
-                self.hass.config_entries.async_update_entry(
-                    self.entry, data={**self.entry.data, CONF_COOKIE: api.cookie}
-                )
+        async with self._cookie_lock:
+            used = self.entry.data.get(CONF_COOKIE)
+            if used:
+                # They may have been updated since this client was created
+                api.cookie = used
+            try:
+                return await api.authenticate()
+            finally:
+                self._save_cookie(api, used)
+
+    async def async_refresh_session(self) -> SessionCheck:
+        """Keep the browser session in use, and keep any cookies it updates."""
+        async with self._cookie_lock:
+            api = self._new_client()
+            used = self.entry.data.get(CONF_COOKIE)
+            try:
+                return await api.refresh_session()
+            finally:
+                self._save_cookie(api, used)
+                await api.close()
+
+    def _save_cookie(self, api: SoCalGasAPI, used: str | None) -> None:
+        """Save updated cookies, unless a new one was entered in the meantime."""
+        if used and api.cookie and self.entry.data.get(CONF_COOKIE) == used:
+            # Does nothing if they are unchanged
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, CONF_COOKIE: api.cookie}
+            )
 
     async def _async_update_data(self) -> dict:
         """Fetch new data from SoCal Gas.

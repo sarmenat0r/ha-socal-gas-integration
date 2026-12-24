@@ -28,6 +28,8 @@ SoCalGasAPI.authenticate()
 
 With a cookie, `authenticate()` skips Browserless: `initialize-ways-to-save` issues the AccessToken as the `WTS_SSO` cookie, and `module/verify` activates it (usage calls answer code 701 otherwise). The coordinator saves the cookies the site updates after each login. Only `SoCalGasSessionExpired` triggers reauth here: a 401 from the handoff, or a redirect to the login page. Any other answer without a token (a 403, `/ui/error`) is a connection error, so it is retried.
 
+Between updates, `keepalive.py` contacts the site about every 10 minutes, because an unused session was seen to end within 11 hours. It never starts reauth; only an update or re-download does. When a session ends it logs one warning with the session's age and the longest gap between checks: a similar age each time means a fixed limit. Logins and keep-alives share `_cookie_lock` so that neither overwrites cookies the other just received.
+
 `browser.py` returns `error_type` "auth", "interstitial" or "connection". The coordinator recognises a rejected password by the script's message text (`LOGIN_REJECTED`); a test keeps the two in step.
 
 ### Data Pipeline
@@ -54,6 +56,7 @@ Green Button ZIP → parse XML → GreenButtonReading[] → async_merge_and_impo
 | `coordinator.py` | DataUpdateCoordinator — daily fetches, chunked historical import |
 | `statistics.py` | Converts readings to HA statistics format (ft³ + USD) |
 | `green_button_parser.py` | Parses Green Button ESPI XML |
+| `keepalive.py` | Keeps a cookie login's session in use between updates |
 | `const.py` | Constants and config keys |
 | `__init__.py` | Entry setup — creates coordinator if the entry can log in (`updates_automatically()`) |
 
@@ -64,6 +67,7 @@ Beyond the pages the browser visits:
 | Endpoint | Base | Auth | Purpose |
 |----------|------|------|---------|
 | `/api/v1/web-user/authentication/initialize-ways-to-save` | myaccount.socalgas.com | Browser cookies | Issues AccessToken |
+| `/api/v1/web-user/authentication/validate-and-refresh-session` | myaccount.socalgas.com | Browser cookies | Keeps the session in use |
 | `/connectorsso/api/module/verify` | socal.smartcmobile.com | AccessToken | Activates a new AccessToken |
 | `/connectorsso/api/account/list` | socal.smartcmobile.com | AccessToken | Account list |
 | `/connectorsso/api/usage/gnnmapping` | socal.smartcmobile.com | AccessToken | Meter mapping |

@@ -9,6 +9,7 @@ from homeassistant.helpers.event import async_call_later
 
 from .const import (
     CONF_BROWSERLESS_URL,
+    CONF_COOKIE,
     CONF_USERNAME,
     DEFAULT_BROWSERLESS_URL,
     DOMAIN,
@@ -47,6 +48,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # updates. Since this integration has no entity platforms (data goes
         # straight to long-term statistics), we add a no-op listener.
         entry.async_on_unload(coordinator.async_add_listener(lambda: None))
+
+        if entry.data.get(CONF_COOKIE):
+            from .keepalive import SessionKeepAlive
+
+            SessionKeepAlive(hass, entry, coordinator).start()
 
         # A login plus a long import can take minutes, so neither the config
         # flow nor HA startup may wait for it. Cancelled if the entry unloads.
