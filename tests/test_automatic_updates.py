@@ -11,6 +11,7 @@ from homeassistant.components.persistent_notification import (
 )
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
+from homeassistant.helpers.translation import async_get_translations
 
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
@@ -548,6 +549,19 @@ async def test_unusable_cookie_is_explained(ha, fake_api, error, shown):
     result = await cookie_flow(ha)
     assert result["step_id"] == "cookie"
     assert result["errors"] == {"base": shown}
+
+
+async def test_cookie_screens_link_to_the_login_page(ha, fake_api, account_entry):
+    fake_api(auth_error=SoCalGasSessionExpired("expired"))
+    setup = await cookie_flow(ha)
+    await start(ha, cookie_entry(account_entry))
+    (flow,) = reauth_flows(ha)
+    reauth = await ha.config_entries.flow.async_configure(flow["flow_id"])
+    texts = await async_get_translations(ha, "en", "config", {DOMAIN})
+    for form in (setup, reauth):
+        text = texts[f"component.{DOMAIN}.config.step.{form['step_id']}.description"]
+        shown = text.format(**form["description_placeholders"])
+        assert "(https://myaccount.socalgas.com)" in shown
 
 
 async def test_cookie_for_a_known_account_is_not_added_twice(ha, fake_api, account_entry):

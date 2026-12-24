@@ -24,7 +24,7 @@
       },
       "cookie": {
         "title": "SoCal Gas Browser Cookie",
-        "description": "Use a browser session you are already logged in to. Browserless Chrome is not needed. The cookie is stored locally and only used to download your usage data.\n\n1. Log in at [myaccount.socalgas.com](https://myaccount.socalgas.com) in a desktop browser.\n2. Press F12, open the **Network** tab and reload the page.\n3. Select a request to **myaccount.socalgas.com** and find **Cookie** under Request Headers.\n4. Copy its whole value and paste it below.\n\nThen close the browser tab without logging out, because logging out ends the session.\n\nWhen the session expires, Home Assistant will ask you for a new cookie.",
+        "description": "Use a browser session you are already logged in to. Browserless Chrome is not needed. The cookie is stored locally and only used to download your usage data.\n\n1. Log in at [myaccount.socalgas.com]({login_url}) in a desktop browser.\n2. Press F12, open the **Network** tab and reload the page.\n3. Select a request to **myaccount.socalgas.com** and find **Cookie** under Request Headers.\n4. Copy its whole value and paste it below.\n\nThen close the browser tab without logging out, because logging out ends the session.\n\nWhen the session expires, Home Assistant will ask you for a new cookie.",
         "data": {
           "cookie": "Cookie"
         }
@@ -72,7 +72,7 @@
       },
       "reauth_cookie": {
         "title": "Re-authenticate SoCal Gas",
-        "description": "Your SoCal Gas browser session has expired. Please enter a new cookie.\n\n1. Log in at [myaccount.socalgas.com](https://myaccount.socalgas.com) in a desktop browser.\n2. Press F12, open the **Network** tab and reload the page.\n3. Select a request to **myaccount.socalgas.com** and find **Cookie** under Request Headers.\n4. Copy its whole value and paste it below.\n\nThen close the browser tab without logging out, because logging out ends the session.",
+        "description": "Your SoCal Gas browser session has expired. Please enter a new cookie.\n\n1. Log in at [myaccount.socalgas.com]({login_url}) in a desktop browser.\n2. Press F12, open the **Network** tab and reload the page.\n3. Select a request to **myaccount.socalgas.com** and find **Cookie** under Request Headers.\n4. Copy its whole value and paste it below.\n\nThen close the browser tab without logging out, because logging out ends the session.",
         "data": {
           "cookie": "Cookie"
         }

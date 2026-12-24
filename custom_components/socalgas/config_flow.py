@@ -26,7 +26,12 @@ from homeassistant.helpers.selector import (
 )
 from homeassistant.util import dt as dt_util
 
-from .api import SoCalGasAPI, SoCalGasAuthError, SoCalGasConnectionError
+from .api import (
+    MYACCOUNT_BASE,
+    SoCalGasAPI,
+    SoCalGasAuthError,
+    SoCalGasConnectionError,
+)
 from .const import (
     CONF_ACCOUNT_NAME,
     CONF_ACCOUNT_NUMBER,
@@ -228,6 +233,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="cookie",
             data_schema=STEP_COOKIE_SCHEMA,
             errors=errors,
+            description_placeholders={"login_url": MYACCOUNT_BASE},
         )
 
     async def async_step_account_name(
@@ -454,6 +460,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_cookie",
             data_schema=STEP_COOKIE_SCHEMA,
             errors=errors,
+            description_placeholders={"login_url": MYACCOUNT_BASE},
         )
 
     async def async_step_reauth_confirm(
