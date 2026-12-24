@@ -117,9 +117,11 @@ class TestExceptions:
 class FakeResponse:
     """One canned HTTP response."""
 
-    def __init__(self, status, body):
+    def __init__(self, status, body, url="https://myaccount.socalgas.com/"):
         self.status = status
         self._body = body
+        self.url = URL(url)
+        self.history = ()
         self.cookies = SimpleCookie()
 
     async def __aenter__(self):
@@ -129,6 +131,8 @@ class FakeResponse:
         return False
 
     async def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
         return self._body
 
     async def text(self):
@@ -176,18 +180,22 @@ def test_personal_details_stay_out_of_logs_and_errors(caplog, call, status, body
 
 
 @pytest.mark.parametrize(
-    ("header", "status", "issued", "expected"),
+    ("header", "status", "landed_on", "issued", "expected"),
     [
-        ("Cookie: sid=a/b+c==; WTS_SSO=old", 200, "new/+==", "new/+=="),
-        ("sid=a/b+c==; WTS_SSO=old;", 200, None, "old"),
-        ("sid=a/b+c==", 401, None, SoCalGasSessionExpired),
-        ("sid=a/b+c==", 200, None, SoCalGasSessionExpired),
-        ("sid=a/b+c==", 429, None, SoCalGasConnectionError),
-        ("sid=a/b+c==", 500, None, SoCalGasConnectionError),
-        ("nothing useful", 200, None, SoCalGasAuthError),
+        ("Cookie: sid=a/b+c==; WTS_SSO=old", 200, "/api", "new/+==", "new/+=="),
+        ("sid=a/b+c==; WTS_SSO=old", 401, "/api", None, SoCalGasSessionExpired),
+        ("sid=a/b+c==", 200, "/ui/login", None, SoCalGasSessionExpired),
+        # Not evidence that the session ended, so no new cookie is asked for.
+        # Nor is the pasted token used, which would hide the failure.
+        ("sid=a/b+c==; WTS_SSO=old", 200, "/api", None, SoCalGasConnectionError),
+        ("sid=a/b+c==", 200, "/ui/error", None, SoCalGasConnectionError),
+        ("sid=a/b+c==", 403, "/api", None, SoCalGasConnectionError),
+        ("sid=a/b+c==", 429, "/api", None, SoCalGasConnectionError),
+        ("sid=a/b+c==", 500, "/api", None, SoCalGasConnectionError),
+        ("nothing useful", 200, "/api", None, SoCalGasAuthError),
     ],
 )
-def test_cookie_login_hands_over_the_token(header, status, issued, expected):
+def test_cookie_login_hands_over_the_token(header, status, landed_on, issued, expected):
     """Browser cookies are exchanged for a token, which is activated before use."""
     calls = []
 
@@ -203,7 +211,7 @@ def test_cookie_login_hands_over_the_token(header, status, issued, expected):
                 assert sent["sid"].coded_value == "a/b+c=="
                 if issued:
                     session.cookie_jar.update_cookies({"WTS_SSO": issued}, URL(url))
-                return FakeResponse(status, None)
+                return FakeResponse(status, None, f"https://myaccount.socalgas.com{landed_on}")
             if url == ACCOUNT_LIST_URL:
                 return FakeResponse(200, [{"Id": "1408090780"}])
             return FakeResponse(200, {"GnnMeterMap": [{"MeterNumber": "1"}]})
@@ -244,7 +252,8 @@ def test_cookie_header_skips_unusable_parts():
     assert asyncio.run(run()) == 2
 
 
-def test_updated_cookies_are_kept_for_the_next_login():
+@pytest.mark.parametrize("during_redirect", [False, True])
+def test_updated_cookies_are_kept_for_the_next_login(during_redirect):
     """The site's new value wins even when it is set for all of socalgas.com."""
 
     async def run():
@@ -259,7 +268,11 @@ def test_updated_cookies_are_kept_for_the_next_login():
         def post(url, **kwargs):
             # aiohttp does this with the cookies of every response
             session.cookie_jar.update_cookies(response.cookies, URL(url))
-            return response
+            if not during_redirect:
+                return response
+            final = FakeResponse(200, None)
+            final.history = (response,)
+            return final
 
         try:
             with patch.object(session, "post", post):
@@ -270,3 +283,53 @@ def test_updated_cookies_are_kept_for_the_next_login():
     token, cookie = asyncio.run(run())
     assert token == "token"
     assert set(cookie.split("; ")) == {"sid=new/+==", "other=1"}
+
+
+ACCOUNTS = FakeResponse(200, [{"Id": "1408090780"}])
+
+
+@pytest.mark.parametrize(
+    ("accounts", "meters", "expected"),
+    [
+        (TimeoutError(), None, "TimeoutError"),
+        (FakeResponse(503, None), None, "503"),
+        (FakeResponse(429, None), None, "429"),
+        (FakeResponse(200, ValueError("not JSON")), None, "not JSON"),
+        (ACCOUNTS, TimeoutError(), "TimeoutError"),
+        (ACCOUNTS, FakeResponse(200, ValueError("not JSON")), "not JSON"),
+        (ACCOUNTS, FakeResponse(200, ["text"]), "Unexpected"),
+    ],
+)
+def test_site_trouble_is_not_blamed_on_the_login(accounts, meters, expected):
+    """Outages, timeouts and garbled answers are connection errors with a reason."""
+    session = MagicMock(closed=False)
+    session.post = MagicMock(side_effect=[accounts, meters])
+    api = SoCalGasAPI(session=session)
+    api._access_token = "token"
+
+    async def run():
+        number = await api._get_account_number_smartcmobile(session)
+        await api._get_gnn_mapping(session, number)
+
+    with pytest.raises(SoCalGasConnectionError, match=expected):
+        asyncio.run(run())
+
+
+def test_download_timeout_has_a_reason():
+    session = MagicMock(closed=False)
+    session.post = MagicMock(side_effect=TimeoutError())
+    api = SoCalGasAPI(session=session)
+    api._access_token = "token"
+    api._account_info = AccountInfo("0", "0", "0", "0")
+    now = datetime(2026, 1, 1)
+    with pytest.raises(SoCalGasConnectionError, match="TimeoutError"):
+        asyncio.run(api.download_green_button(now, now))
+
+
+def test_refused_token_is_a_login_problem():
+    session = MagicMock(closed=False)
+    session.post = MagicMock(return_value=FakeResponse(401, None))
+    api = SoCalGasAPI(session=session)
+    api._access_token = "token"
+    with pytest.raises(SoCalGasAuthError):
+        asyncio.run(api._get_account_number_smartcmobile(session))

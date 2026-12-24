@@ -54,6 +54,7 @@ class FakeAPI:
         self.updated_cookie = updated_cookie
         self.cookie = None
         self.logins = 0
+        self.closes = 0
         self.downloads: list[tuple[datetime, datetime]] = []
         self.account_info = ACCOUNT
 
@@ -78,4 +79,4 @@ class FakeAPI:
         return green_button_zip(self.rows)
 
     async def close(self):
-        pass
+        self.closes += 1

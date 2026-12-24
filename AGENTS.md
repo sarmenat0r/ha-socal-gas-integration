@@ -26,7 +26,7 @@ SoCalGasAPI.authenticate()
   → Download Green Button ZIPs over plain HTTP with the AccessToken
 ```
 
-With a cookie, `authenticate()` skips Browserless: `initialize-ways-to-save` issues the AccessToken as the `WTS_SSO` cookie, and `module/verify` activates it (usage calls answer code 701 otherwise). The coordinator saves the cookies the site updates after each login. `SoCalGasSessionExpired` is what triggers reauth here.
+With a cookie, `authenticate()` skips Browserless: `initialize-ways-to-save` issues the AccessToken as the `WTS_SSO` cookie, and `module/verify` activates it (usage calls answer code 701 otherwise). The coordinator saves the cookies the site updates after each login. Only `SoCalGasSessionExpired` triggers reauth here: a 401 from the handoff, or a redirect to the login page. Any other answer without a token (a 403, `/ui/error`) is a connection error, so it is retried.
 
 `browser.py` returns `error_type` "auth", "interstitial" or "connection". The coordinator recognises a rejected password by the script's message text (`LOGIN_REJECTED`); a test keeps the two in step.
 

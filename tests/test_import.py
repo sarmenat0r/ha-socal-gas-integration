@@ -81,8 +81,9 @@ async def test_two_accounts_cannot_share_a_name(add_by_upload):
     assert result["errors"] == {"account_name": "name_in_use"}
 
 
-async def test_blank_account_name_is_rejected(add_by_upload):
-    result = await add_by_upload("", [(datetime(2026, 7, 1, 0), 6, 12)])
+@pytest.mark.parametrize("name", ["", "---", "!!!"])
+async def test_account_name_without_letters_or_digits_is_rejected(add_by_upload, name):
+    result = await add_by_upload(name, [(datetime(2026, 7, 1, 0), 6, 12)])
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"account_name": "invalid_name"}
 

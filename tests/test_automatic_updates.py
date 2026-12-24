@@ -606,3 +606,38 @@ async def test_site_outage_does_not_ask_for_a_cookie(ha, fake_api, account_entry
     fake_api(auth_error=SoCalGasConnectionError("site down"))
     await start(ha, cookie_entry(account_entry))
     assert reauth_flows(ha) == []
+
+
+async def test_redownload_with_an_expired_session_asks_for_a_cookie(
+    ha, fake_api, account_entry
+):
+    api = fake_api(rows=recent_rows())
+    entry = cookie_entry(account_entry)
+    await start(ha, entry)
+    api.auth_error = SoCalGasSessionExpired("expired")
+    await redownload(ha, entry)
+    (flow,) = reauth_flows(ha)
+    assert flow["step_id"] == "reauth_cookie"
+    assert any("expired" in m for m in notifications(ha))
+
+
+@pytest.mark.parametrize("log_in", [cookie_flow, credentials_flow])
+async def test_abandoned_setup_closes_its_connection(ha, fake_api, log_in):
+    api = fake_api()
+    flow = await log_in(ha)
+    assert flow["step_id"] == "account_name"
+    assert api.closes == 0
+    ha.config_entries.flow.async_abort(flow["flow_id"])
+    await ha.async_block_till_done()
+    assert api.closes == 1
+
+
+async def test_finished_setup_leaves_its_connection_to_the_entry(ha, fake_api):
+    api = fake_api(rows=recent_rows())
+    flow = await cookie_flow(ha)
+    for answer in ({"account_name": "Home"}, {"lookback_days": 5}):
+        flow = await ha.config_entries.flow.async_configure(flow["flow_id"], answer)
+    with patch.object(ha.config_entries, "async_setup", return_value=True):
+        await ha.config_entries.flow.async_configure(flow["flow_id"], {})
+        await ha.async_block_till_done()
+    assert api.closes == 0

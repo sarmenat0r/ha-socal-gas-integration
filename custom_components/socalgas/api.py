@@ -37,6 +37,8 @@ MYACCOUNT_HEADERS = {
     "Referer": f"{MYACCOUNT_BASE}/ui/ways-to-save/analyze-usage",
 }
 
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=120)
+
 SMARTCMOBILE_HEADERS = {
     "PortalType": "R",
     "Module": "",
@@ -51,6 +53,11 @@ def _outline(data: object) -> str:
     if isinstance(data, list):
         return f"{len(data)} x {_outline(data[0])}" if data else "empty list"
     return type(data).__name__
+
+
+def _reason(err: Exception) -> str:
+    """Describe an error; a timeout has no message of its own."""
+    return str(err) or type(err).__name__
 
 
 class SoCalGasAuthError(Exception):
@@ -156,24 +163,31 @@ class SoCalGasAPI:
 
     async def _get_access_token(self, session: aiohttp.ClientSession) -> str:
         """Exchange the myaccount session for a SmartCMobile AccessToken."""
-        # Remove any pasted token so the site issues a fresh one
-        previous = self._token_cookie(session)
+        # Remove any pasted token so the site issues a fresh one. There is no
+        # falling back to it: it expires, and would hide that this has failed.
         session.cookie_jar.clear(lambda cookie: cookie.key == TOKEN_COOKIE)
         try:
             async with session.post(
                 TOKEN_HANDOFF_URL, headers=MYACCOUNT_HEADERS
             ) as resp:
                 status = resp.status
-                updated = {k: c.value for k, c in resp.cookies.items() if c.value}
+                landed_on = resp.url.path
+                updated = {
+                    name: cookie.value
+                    for hop in (*resp.history, resp)
+                    if hop.url.host == URL(MYACCOUNT_BASE).host
+                    for name, cookie in hop.cookies.items()
+                    if cookie.value
+                }
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise SoCalGasConnectionError(f"Token handoff error: {err}") from err
+            raise SoCalGasConnectionError(
+                f"Token handoff error: {_reason(err)}"
+            ) from err
 
         if issued := self._token_cookie(session):
             # A cookie the site updates for all of socalgas.com would otherwise
             # lose to the pasted one, which was stored for this host only.
             session.cookie_jar.update_cookies(updated, URL(MYACCOUNT_BASE))
-            # The token is left out: once it expires, falling back to it would
-            # hide that the session has ended.
             self._cookie = "; ".join(
                 f"{name}={cookie.value}"
                 for name, cookie in session.cookie_jar.filter_cookies(
@@ -182,15 +196,14 @@ class SoCalGasAPI:
                 if name != TOKEN_COOKIE
             )
             return issued
-        if previous:
-            _LOGGER.debug(
-                "Token handoff (%s) issued no token; using the pasted one", status
+        if status == 401 or "/login" in landed_on:
+            raise SoCalGasSessionExpired(
+                "The SoCal Gas browser session has expired. Enter a new cookie."
             )
-            return previous
-        if status == 429 or status >= 500:
-            raise SoCalGasConnectionError(f"Token handoff failed with status {status}")
-        raise SoCalGasSessionExpired(
-            "The SoCal Gas browser session has expired. Enter a new cookie."
+        # Rate limiting leads to an error page, and blocked requests to a 403.
+        # Neither says anything about the session.
+        raise SoCalGasConnectionError(
+            f"SoCal Gas did not issue an AccessToken (status {status}, {landed_on})"
         )
 
     async def _activate_access_token(
@@ -210,14 +223,17 @@ class SoCalGasAPI:
             ) as resp:
                 _LOGGER.debug("SmartCMobile module verify status: %s", resp.status)
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise SoCalGasConnectionError(f"Token activation error: {err}") from err
+            raise SoCalGasConnectionError(
+                f"Token activation error: {_reason(err)}"
+            ) from err
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         """Get or create an aiohttp session with cookie jar."""
         if self._session is None or self._session.closed:
             # Browser cookies must be sent back exactly as they were copied
             self._session = aiohttp.ClientSession(
-                cookie_jar=aiohttp.CookieJar(quote_cookie=False)
+                cookie_jar=aiohttp.CookieJar(quote_cookie=False),
+                timeout=REQUEST_TIMEOUT,
             )
         return self._session
 
@@ -266,6 +282,11 @@ class SoCalGasAPI:
         self, session: aiohttp.ClientSession
     ) -> str:
         """Get the account number via SmartCMobile using the AccessToken."""
+        if not self._access_token:
+            raise SoCalGasAuthError(
+                "Must authenticate before requesting account details"
+            )
+
         try:
             async with session.post(
                 ACCOUNT_LIST_URL,
@@ -277,6 +298,10 @@ class SoCalGasAPI:
                 },
             ) as resp:
                 _LOGGER.debug("SmartCMobile account list status: %s", resp.status)
+                if resp.status not in (200, 401, 403):
+                    raise SoCalGasConnectionError(
+                        f"Account list failed with status {resp.status}"
+                    )
                 if resp.status == 200:
                     data = await resp.json()
                     _LOGGER.debug(
@@ -290,7 +315,7 @@ class SoCalGasAPI:
                         if isinstance(data, dict)
                         else []
                     )
-                    if accounts:
+                    if isinstance(accounts, list) and accounts:
                         acct = accounts[0]
                         if isinstance(acct, dict):
                             number = str(
@@ -303,8 +328,10 @@ class SoCalGasAPI:
                                 number = number[:10]
                             if number:
                                 return number
-        except (aiohttp.ClientError, ValueError) as err:
-            _LOGGER.debug("Could not get SmartCMobile account list: %s", err)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise SoCalGasConnectionError(
+                f"Account list error: {_reason(err)}"
+            ) from err
 
         raise SoCalGasAuthError(
             "Could not determine account number. "
@@ -315,6 +342,11 @@ class SoCalGasAPI:
         self, session: aiohttp.ClientSession, account_number: str
     ) -> AccountInfo:
         """Get GNN mapping to find meter number and GNN ID."""
+        if not self._access_token:
+            raise SoCalGasAuthError(
+                "Must authenticate before requesting account details"
+            )
+
         try:
             async with session.post(
                 GNN_MAPPING_URL,
@@ -352,6 +384,11 @@ class SoCalGasAPI:
                         f"Unexpected GNN mapping response: {_outline(data)}"
                     )
 
+                if not isinstance(mapping, dict):
+                    raise SoCalGasConnectionError(
+                        f"Unexpected GNN mapping response: {_outline(data)}"
+                    )
+
                 gnn_id = str(mapping.get("GnnId", "") or mapping.get("gnnId", ""))
                 return AccountInfo(
                     account_number=account_number,
@@ -365,8 +402,8 @@ class SoCalGasAPI:
                         or gnn_id
                     ),
                 )
-        except aiohttp.ClientError as err:
-            raise SoCalGasConnectionError(f"GNN mapping error: {err}") from err
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise SoCalGasConnectionError(f"GNN mapping error: {_reason(err)}") from err
 
     async def download_green_button(
         self,
@@ -425,7 +462,7 @@ class SoCalGasAPI:
                         f"Green Button download failed ({resp.status})"
                     )
                 return await resp.read()
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise SoCalGasConnectionError(
-                f"Green Button download error: {err}"
+                f"Green Button download error: {_reason(err)}"
             ) from err

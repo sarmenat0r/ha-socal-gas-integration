@@ -316,6 +316,8 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
             ) as err:
                 _LOGGER.error("Redownload failed: %s", redact(err))
                 self._notify_failure("Re-download", err)
+                if isinstance(err, SoCalGasSessionExpired):
+                    self.entry.async_start_reauth(self.hass)
             except Exception as err:
                 _LOGGER.exception("Unexpected error during redownload")
                 self._notify_failure("Re-download", err)

@@ -106,10 +106,17 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
         self._lookback_days: int = 365
         self._accounts: list[dict] = []
 
+    @callback
+    def async_remove(self) -> None:
+        """Close a logged-in client that was not handed over to an entry."""
+        if self._api:
+            self.hass.async_create_task(self._api.close())
+
     def _name_errors(self, account_name: str) -> dict[str, str]:
         """Reject names that would share statistics with another account."""
         slug = account_slug(account_name)
-        if not slug:
+        # HA turns a name with nothing usable in it into "unknown".
+        if not slug or (slug == "unknown" and slug not in account_name.lower()):
             return {CONF_ACCOUNT_NAME: "invalid_name"}
         if any(
             account_slug(entry.data.get(CONF_ACCOUNT_NAME, "home")) == slug
@@ -275,6 +282,7 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                 self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[
                     self._account_number
                 ] = self._api
+                self._api = None
 
             if self._cookie:
                 login = {CONF_COOKIE: self._cookie}
