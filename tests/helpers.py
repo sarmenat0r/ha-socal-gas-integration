@@ -1,11 +1,12 @@
 """Test helpers: synthetic Green Button exports and a fake SoCal Gas API."""
 from __future__ import annotations
 
+import asyncio
 import io
 import zipfile
 from datetime import datetime, timezone
 
-from custom_components.socalgas.api import AccountInfo
+from custom_components.socalgas.api import AccountInfo, SoCalGasConnectionError
 
 ACCOUNT = AccountInfo(
     account_number="1234567890",
@@ -76,6 +77,11 @@ class FakeAPI:
         self.downloads.append((start_date, end_date))
         if self.download_error:
             raise self.download_error
+        # Closing a client cuts off whatever it is downloading
+        closes = self.closes
+        await asyncio.sleep(0)
+        if self.closes != closes:
+            raise SoCalGasConnectionError("Server disconnected")
         return green_button_zip(self.rows)
 
     async def close(self):

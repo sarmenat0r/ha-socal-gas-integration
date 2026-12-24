@@ -468,6 +468,7 @@ async def test_new_password_for_another_account_is_refused(ha, fake_api, account
     result = await submit_new_password(ha)
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "wrong_account"}
+    assert api.closes == 2  # by the failed update, then by the refused login
     assert entry.data["account_number"] == "9999999999"
     assert entry.data["password"] == "not-a-real-password"
 

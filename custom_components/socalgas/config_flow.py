@@ -393,15 +393,20 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Log in to check the new login details, then store them."""
         reauth_entry = self._get_reauth_entry()
-        account_info = await api.authenticate()
-        known_account = reauth_entry.data.get(CONF_ACCOUNT_NUMBER)
-        if known_account and known_account != account_info.account_number:
-            # Its data would be mixed into this account's history.
-            raise _WrongAccount
+        try:
+            account_info = await api.authenticate()
+            known_account = reauth_entry.data.get(CONF_ACCOUNT_NUMBER)
+            if known_account and known_account != account_info.account_number:
+                # Its data would be mixed into this account's history.
+                raise _WrongAccount
+        except BaseException:
+            await api.close()
+            raise
 
         if api.cookie:
             login = {**login, CONF_COOKIE: api.cookie}
-        # The reloaded entry picks this up instead of logging in again.
+        # The reloaded entry picks this up instead of logging in again. It may
+        # start downloading at once, so only the entry may close it from here on.
         self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[
             account_info.account_number
         ] = api
@@ -431,9 +436,6 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_cookie"
             except SoCalGasConnectionError:
                 errors["base"] = "site_unavailable"
-            finally:
-                # Only drops the connection; the client reconnects when used.
-                await api.close()
 
         return self.async_show_form(
             step_id="reauth_cookie",
@@ -473,9 +475,6 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_auth"
             except SoCalGasConnectionError:
                 errors["base"] = "cannot_connect"
-            finally:
-                # Only drops the connection; the client reconnects when used.
-                await api.close()
 
         return self.async_show_form(
             step_id="reauth_confirm",

@@ -85,6 +85,8 @@ Beyond the pages the browser visits:
 
 7. **Green Button downloads max ~31 days per request.** The coordinator chunks requests into 30-day windows.
 
+8. **`ServiceLocationId` needs its leading zero.** It is the GNN ID padded to 10 digits, while `GnnId` itself is sent unpadded. Get it wrong and the Green Button download answers 500.
+
 ## Testing
 
 See the README for setup. Tests run against a real Home Assistant and recorder; only the SoCal Gas API client is faked (`tests/helpers.py`), and Green Button files are synthetic.

@@ -389,18 +389,22 @@ class SoCalGasAPI:
                         f"Unexpected GNN mapping response: {_outline(data)}"
                     )
 
+                _LOGGER.debug("GNN mapping meter: %s", _outline(mapping))
                 gnn_id = str(mapping.get("GnnId", "") or mapping.get("gnnId", ""))
+                location_id = str(
+                    mapping.get("ServiceLocationId", "")
+                    or mapping.get("serviceLocationId", "")
+                    or gnn_id
+                )
                 return AccountInfo(
                     account_number=account_number,
                     meter_number=str(
                         mapping.get("MeterNumber", "") or mapping.get("meterNumber", "")
                     ),
                     gnn_id=gnn_id,
-                    service_location_id=str(
-                        mapping.get("ServiceLocationId", "")
-                        or mapping.get("serviceLocationId", "")
-                        or gnn_id
-                    ),
+                    # GNN IDs lack the leading zero that a location ID needs;
+                    # without it, downloads fail with status 500.
+                    service_location_id=location_id.zfill(10) if location_id else "",
                 )
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             raise SoCalGasConnectionError(f"GNN mapping error: {_reason(err)}") from err

@@ -333,3 +333,40 @@ def test_refused_token_is_a_login_problem():
     api._access_token = "token"
     with pytest.raises(SoCalGasAuthError):
         asyncio.run(api._get_account_number_smartcmobile(session))
+
+
+@pytest.mark.parametrize(
+    ("meter", "location"),
+    [
+        # The site drops the leading zero of a GNN ID, but not of a location ID
+        ({"MeterNumber": "1", "GnnId": "123456700"}, "0123456700"),
+        ({"MeterNumber": "1", "GnnId": 123456700}, "0123456700"),
+        ({"MeterNumber": "1", "GnnId": "1234567800"}, "1234567800"),
+        (
+            {"MeterNumber": "1", "GnnId": "5", "ServiceLocationId": "0123456700"},
+            "0123456700",
+        ),
+        ({"MeterNumber": "1"}, ""),
+    ],
+)
+def test_download_sends_a_ten_digit_service_location(meter, location):
+    session = MagicMock(closed=False)
+    session.post = MagicMock(
+        side_effect=[
+            FakeResponse(200, {"GnnMeterMap": [meter]}),
+            FakeResponse(500, None),
+        ]
+    )
+    api = SoCalGasAPI(session=session)
+    api._access_token = "token"
+    now = datetime(2026, 1, 1)
+
+    async def run():
+        api._account_info = await api._get_gnn_mapping(session, "0123456701")
+        await api.download_green_button(now, now)
+
+    with pytest.raises(SoCalGasConnectionError, match="500"):
+        asyncio.run(run())
+    sent = session.post.call_args.kwargs["json"]["CustomAttribute"]
+    assert sent["ServiceLocationId"] == location
+    assert sent["GnnId"] == str(meter.get("GnnId", ""))
