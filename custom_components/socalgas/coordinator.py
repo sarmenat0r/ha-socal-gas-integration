@@ -18,16 +18,22 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from .api import SoCalGasAPI, SoCalGasAuthError, SoCalGasConnectionError
 from .const import (
+    CONF_ACCOUNT_NUMBER,
     CONF_BROWSERLESS_URL,
+    CONF_LAST_UPDATE,
     CONF_LOOKBACK_DAYS,
     CONF_PASSWORD,
     CONF_REFRESH_INTERVAL_HOURS,
     CONF_USERNAME,
     DEFAULT_REFRESH_INTERVAL_HOURS,
     DOMAIN,
+    LOGGED_IN_CLIENTS,
+    MIN_REFRESH_INTERVAL_HOURS,
+    PACIFIC,
     redact,
 )
 from .green_button_parser import drop_unpublished_hours, parse_green_button_xml
@@ -51,8 +57,11 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize the coordinator."""
-        interval_hours = entry.options.get(
-            CONF_REFRESH_INTERVAL_HOURS, DEFAULT_REFRESH_INTERVAL_HOURS
+        interval_hours = max(
+            MIN_REFRESH_INTERVAL_HOURS,
+            entry.options.get(
+                CONF_REFRESH_INTERVAL_HOURS, DEFAULT_REFRESH_INTERVAL_HOURS
+            ),
         )
         super().__init__(
             hass,
@@ -64,6 +73,26 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self._api: SoCalGasAPI | None = None
         self._download_lock = asyncio.Lock()
+
+    def _logged_in_clients(self) -> dict[str, SoCalGasAPI]:
+        """Return the clients config flows have left for a first refresh."""
+        return self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})
+
+    def time_until_due(self) -> timedelta | None:
+        """Return how long the next refresh can wait, or None if it is due now."""
+        last_update = dt_util.parse_datetime(
+            self.entry.data.get(CONF_LAST_UPDATE, "")
+        )
+        if (
+            last_update is None
+            or not self.entry.data.get(CONF_INITIAL_IMPORT_DONE)
+            or self.entry.data.get(CONF_ACCOUNT_NUMBER) in self._logged_in_clients()
+        ):
+            return None
+        elapsed = dt_util.utcnow() - last_update
+        if timedelta(0) <= elapsed < self.update_interval:
+            return self.update_interval - elapsed
+        return None
 
     async def _async_update_data(self) -> dict:
         """Fetch new data from SoCal Gas.
@@ -93,7 +122,9 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
         """Run the actual update (must be called under _download_lock)."""
         # Reuse the already-authenticated API from the config flow if
         # available, to avoid a second login that triggers rate limiting.
-        pending_api = self.hass.data.get(DOMAIN, {}).pop("pending_api", None)
+        pending_api = self._logged_in_clients().pop(
+            self.entry.data.get(CONF_ACCOUNT_NUMBER), None
+        )
         if pending_api:
             _LOGGER.info("Reusing authenticated API from config flow")
             api = pending_api
@@ -131,7 +162,9 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                     _LOGGER.error("Connection error during auth: %s", message)
                     raise UpdateFailed(message) from None
 
-            end_date = datetime.now(tz=timezone.utc)
+            # The API takes calendar dates, so these must be Pacific: in UTC,
+            # every evening would already be tomorrow.
+            end_date = dt_util.now(PACIFIC)
             initial_import_done = self.entry.data.get(
                 CONF_INITIAL_IMPORT_DONE, False
             )
@@ -149,7 +182,7 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                 # capped at MAX_REFRESH_DAYS
                 last_stat = await self._get_latest_statistic_time()
                 if last_stat:
-                    start_date = last_stat - timedelta(days=20)
+                    start_date = last_stat.astimezone(PACIFIC) - timedelta(days=20)
                     earliest = end_date - timedelta(days=MAX_REFRESH_DAYS)
                     if start_date < earliest:
                         start_date = earliest
@@ -171,16 +204,18 @@ class SoCalGasCoordinator(DataUpdateCoordinator):
                 api, start_date, end_date
             )
 
-            # Persist the initial import flag, unless there was nothing to
-            # import, in which case the full lookback is tried again.
-            if not initial_import_done and total_readings:
-                self.hass.config_entries.async_update_entry(
-                    self.entry,
-                    data={
-                        **self.entry.data,
-                        CONF_INITIAL_IMPORT_DONE: True,
-                    },
-                )
+            # If there was nothing to import yet, the full lookback is tried
+            # again next time.
+            self.hass.config_entries.async_update_entry(
+                self.entry,
+                data={
+                    **self.entry.data,
+                    CONF_INITIAL_IMPORT_DONE: bool(
+                        initial_import_done or total_readings
+                    ),
+                    CONF_LAST_UPDATE: dt_util.utcnow().isoformat(),
+                },
+            )
 
             return {
                 "last_update": end_date.isoformat(),

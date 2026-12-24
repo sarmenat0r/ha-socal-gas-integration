@@ -35,6 +35,7 @@ Green Button ZIP → parse XML → GreenButtonReading[] → async_merge_and_impo
 
 - Imports run one at a time and wait for earlier writes to commit. Don't replace that wait with `async_block_till_done()`: it returns early while the last write is still in progress. Tests for this need a file-backed database (`tests/test_import_timing.py`)
 - Every import must go through `async_merge_and_import()`. Each stored hour holds a running total, so skipping the merge corrupts later totals
+- Every refresh is a full login, so avoid extra ones: `last_update` in the entry data stops a restart from refreshing early, and a config flow leaves its logged-in client in `hass.data[LOGGED_IN_CLIENTS]`, keyed by account number, for that account's first refresh
 - Reading start times must be UTC. Python never treats a Pacific time in a clock-change hour as equal to its UTC counterpart
 - `account_slug()` builds statistic IDs; HA rejects anything but lowercase letters, digits and single underscores
 - `async_add_external_statistics` is idempotent — duplicate timestamps are overwritten

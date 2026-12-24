@@ -1,5 +1,6 @@
 """Constants for the SoCal Gas integration."""
 import re
+from zoneinfo import ZoneInfo
 
 DOMAIN = "socalgas"
 CONF_UPLOADED_FILE = "uploaded_file"
@@ -11,6 +12,13 @@ CONF_METER_NUMBER = "meter_number"
 CONF_LOOKBACK_DAYS = "lookback_days"
 CONF_REFRESH_INTERVAL_HOURS = "refresh_interval_hours"
 DEFAULT_REFRESH_INTERVAL_HOURS = 24
+# Every refresh is a full login, and SoCal Gas publishes data about once a day.
+MIN_REFRESH_INTERVAL_HOURS = 12
+CONF_LAST_UPDATE = "last_update"
+# hass.data key: logged-in API clients from a config flow, by account number,
+# waiting for that account's first refresh so it need not log in again.
+LOGGED_IN_CLIENTS = "socalgas_logged_in_clients"
+PACIFIC = ZoneInfo("America/Los_Angeles")
 CONF_BROWSERLESS_URL = "browserless_url"
 DEFAULT_BROWSERLESS_URL = "http://browserless:3000"
 

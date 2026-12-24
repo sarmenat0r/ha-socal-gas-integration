@@ -3,13 +3,14 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.components.persistent_notification import (
     _async_get_or_create_notifications,
 )
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntryState
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
@@ -333,7 +334,7 @@ async def test_long_outage_is_filled_in(ha, fake_api, account_entry, read_stats)
     with patch("custom_components.socalgas.coordinator.CHUNK_PAUSE_SECONDS", 0):
         await start(ha, account_entry(initial_import_done=True))
     assert api.downloads[0][0] <= last_hour
-    assert api.downloads[-1][1].date() == dt_util.utcnow().date()
+    assert api.downloads[-1][1].date() == datetime.now(ZoneInfo("America/Los_Angeles")).date()
     # No gap between consecutive requests, and none longer than the API allows.
     for (_, end), (begin, _) in zip(api.downloads, api.downloads[1:], strict=False):
         assert begin == end
@@ -355,3 +356,143 @@ async def test_download_with_only_placeholders_counts_as_empty(ha, fake_api, acc
     await start(ha, entry)
     assert notifications(ha) == []
     assert not entry.data.get("initial_import_done")
+
+
+async def reload(ha, entry):
+    await ha.config_entries.async_reload(entry.entry_id)
+    await ha.async_block_till_done(wait_background_tasks=True)
+
+
+async def pass_time(ha, freezer, **delta):
+    freezer.tick(timedelta(**delta))
+    async_fire_time_changed(ha)
+    await ha.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_restart_soon_after_an_update_does_not_log_in(
+    ha, fake_api, account_entry, freezer
+):
+    api = fake_api(rows=recent_rows())
+    entry = account_entry()
+    await start(ha, entry)
+    freezer.tick(timedelta(hours=10))
+    await reload(ha, entry)
+    assert api.logins == 1
+    # The original schedule still holds: 24 hours after the last update.
+    await pass_time(ha, freezer, hours=13)
+    assert api.logins == 1
+    await pass_time(ha, freezer, hours=2)
+    assert api.logins == 2
+    # And it keeps repeating after that.
+    await pass_time(ha, freezer, hours=25)
+    assert api.logins == 3
+
+
+async def test_restart_long_after_an_update_logs_in(ha, fake_api, account_entry, freezer):
+    api = fake_api(rows=recent_rows())
+    entry = account_entry()
+    await start(ha, entry)
+    await ha.config_entries.async_unload(entry.entry_id)
+    freezer.tick(timedelta(hours=30))
+    await ha.config_entries.async_setup(entry.entry_id)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert api.logins == 2
+
+
+async def test_restart_after_a_failed_update_tries_again(ha, fake_api, account_entry):
+    api = fake_api(auth_error=SoCalGasConnectionError("site down"))
+    entry = account_entry(initial_import_done=True)
+    await start(ha, entry)
+    await reload(ha, entry)
+    assert api.logins == 2
+
+
+async def test_refreshing_more_than_twice_a_day_is_not_offered(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    entry = account_entry()
+    await start(ha, entry)
+    flow = await ha.config_entries.options.async_init(entry.entry_id)
+    flow = await ha.config_entries.options.async_configure(
+        flow["flow_id"], {"next_step_id": "settings"}
+    )
+    with pytest.raises(InvalidData):
+        await ha.config_entries.options.async_configure(
+            flow["flow_id"], {"refresh_interval_hours": 11}
+        )
+
+
+async def test_existing_hourly_setting_is_slowed_down(ha, fake_api, account_entry):
+    fake_api(rows=recent_rows())
+    entry = account_entry()
+    entry.add_to_hass(ha)
+    ha.config_entries.async_update_entry(entry, options={"refresh_interval_hours": 1})
+    await start(ha, entry)
+    assert ha.data[DOMAIN][entry.entry_id].update_interval == timedelta(hours=12)
+    # The settings form must open with a value it will accept.
+    flow = await ha.config_entries.options.async_init(entry.entry_id)
+    flow = await ha.config_entries.options.async_configure(
+        flow["flow_id"], {"next_step_id": "settings"}
+    )
+    assert flow["data_schema"]({})["refresh_interval_hours"] == 12
+
+
+async def submit_new_password(ha):
+    (flow,) = reauth_flows(ha)
+    result = await ha.config_entries.flow.async_configure(
+        flow["flow_id"],
+        {"username": "user@example.com", "password": "new-fake-password"},
+    )
+    await ha.async_block_till_done(wait_background_tasks=True)
+    return result
+
+
+async def test_new_password_logs_in_once(ha, fake_api, account_entry, read_stats):
+    api = fake_api(rows=recent_rows(), auth_error=SoCalGasAuthError(BAD_PASSWORD))
+    await start(ha, account_entry())
+    api.auth_error = None
+    api.logins = 0
+    await submit_new_password(ha)
+    assert len(await read_stats(USAGE)) == 3
+    assert api.logins == 1
+
+
+async def test_new_password_for_another_account_is_refused(ha, fake_api, account_entry):
+    api = fake_api(rows=recent_rows(), auth_error=SoCalGasAuthError(BAD_PASSWORD))
+    entry = account_entry(account_number="9999999999")
+    await start(ha, entry)
+    api.auth_error = None
+    result = await submit_new_password(ha)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "wrong_account"}
+    assert entry.data["account_number"] == "9999999999"
+    assert entry.data["password"] == "not-a-real-password"
+
+
+async def test_setup_login_is_only_used_by_its_own_account(
+    ha, fake_api, account_entry, read_stats
+):
+    """A second account's login must not feed the first account's history."""
+    api = fake_api(rows=recent_rows())
+    other = account_entry(account_number="9999999999", initial_import_done=True)
+    await start(ha, other)
+    api.logins = 0
+    flow = await credentials_flow(ha)
+    for answer in ({"account_name": "Second"}, {"lookback_days": 5}):
+        flow = await ha.config_entries.flow.async_configure(flow["flow_id"], answer)
+    # The first account happens to refresh before the new entry starts.
+    with patch.object(ha.config_entries, "async_setup", return_value=True):
+        await ha.config_entries.flow.async_configure(flow["flow_id"], {})
+        assert api.logins == 1
+        await ha.data[DOMAIN][other.entry_id].async_refresh()
+    assert api.logins == 2
+
+
+async def test_evening_download_does_not_ask_for_tomorrow(
+    ha, fake_api, account_entry, freezer
+):
+    freezer.move_to("2026-12-24T03:00:00+00:00")  # 7 PM on the 23rd in Los Angeles
+    api = fake_api(rows=[])
+    await start(ha, account_entry())
+    # The API client sends the calendar date of whatever it is given.
+    assert api.downloads[0][0].strftime("%m/%d/%y") == "12/18/26"
+    assert api.downloads[-1][1].strftime("%m/%d/%y") == "12/23/26"

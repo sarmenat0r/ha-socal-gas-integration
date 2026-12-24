@@ -36,6 +36,8 @@ from .const import (
     DEFAULT_BROWSERLESS_URL,
     DEFAULT_REFRESH_INTERVAL_HOURS,
     DOMAIN,
+    LOGGED_IN_CLIENTS,
+    MIN_REFRESH_INTERVAL_HOURS,
     redact,
 )
 from .green_button_parser import parse_green_button_zip
@@ -60,6 +62,10 @@ STEP_UPLOAD_SCHEMA = vol.Schema(
         ),
     }
 )
+
+
+class _WrongAccount(Exception):
+    """The new credentials belong to a different account."""
 
 
 class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -214,8 +220,9 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             # reuse it for the first refresh instead of re-authenticating
             # (back-to-back logins trigger SoCal Gas rate limiting).
             if self._api:
-                self.hass.data.setdefault(DOMAIN, {})
-                self.hass.data[DOMAIN]["pending_api"] = self._api
+                self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[
+                    self._account_number
+                ] = self._api
 
             return self.async_create_entry(
                 title=self._account_name,
@@ -332,8 +339,15 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
             )
             try:
                 account_info = await api.authenticate()
-                await api.close()
+                known_account = reauth_entry.data.get(CONF_ACCOUNT_NUMBER)
+                if known_account and known_account != account_info.account_number:
+                    # Its data would be mixed into this account's history.
+                    raise _WrongAccount
 
+                # The reloaded entry picks this up instead of logging in again.
+                self.hass.data.setdefault(LOGGED_IN_CLIENTS, {})[
+                    account_info.account_number
+                ] = api
                 return self.async_update_reload_and_abort(
                     reauth_entry,
                     data={
@@ -345,11 +359,14 @@ class SoCalGasConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_METER_NUMBER: account_info.meter_number,
                     },
                 )
+            except _WrongAccount:
+                errors["base"] = "wrong_account"
             except SoCalGasAuthError:
                 errors["base"] = "invalid_auth"
             except SoCalGasConnectionError:
                 errors["base"] = "cannot_connect"
             finally:
+                # Only drops the connection; the client reconnects when used.
                 await api.close()
 
         return self.async_show_form(
@@ -506,8 +523,11 @@ class SoCalGasOptionsFlow(OptionsFlowWithReload):
                 }
             )
 
-        current_interval = self._entry.options.get(
-            CONF_REFRESH_INTERVAL_HOURS, DEFAULT_REFRESH_INTERVAL_HOURS
+        current_interval = max(
+            MIN_REFRESH_INTERVAL_HOURS,
+            self._entry.options.get(
+                CONF_REFRESH_INTERVAL_HOURS, DEFAULT_REFRESH_INTERVAL_HOURS
+            ),
         )
         return self.async_show_form(
             step_id="settings",
@@ -518,7 +538,7 @@ class SoCalGasOptionsFlow(OptionsFlowWithReload):
                         default=current_interval,
                     ): NumberSelector(
                         NumberSelectorConfig(
-                            min=1,
+                            min=MIN_REFRESH_INTERVAL_HOURS,
                             max=168,
                             step=1,
                             mode=NumberSelectorMode.BOX,

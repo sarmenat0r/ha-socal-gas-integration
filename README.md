@@ -141,9 +141,11 @@ Import additional or updated data from a manually downloaded Green Button ZIP fi
 2. Choose **Upload a Green Button file**
 3. Select your ZIP file
 
+If you set up the integration by file upload, nothing updates on its own: repeat this whenever you want newer data, such as once a month. Start each download about three weeks before your last one ended, because SoCal Gas fills in costs late. The overlap is safe.
+
 ### Change Settings
 
-Configure the automatic refresh interval (credentials mode). The default is 24 hours. You can set it anywhere from 1 to 168 hours (1 week).
+Configure the automatic refresh interval (credentials mode). The default is 24 hours. You can set it anywhere from 12 to 168 hours (1 week). Every refresh is a full login, and SoCal Gas publishes new data about once a day.
 
 1. Click **Configure** on the integration
 2. Choose **Change settings**
@@ -151,7 +153,7 @@ Configure the automatic refresh interval (credentials mode). The default is 24 h
 
 ### How Automatic Updates Work
 
-When set up with credentials, the integration automatically downloads new data on a recurring schedule (default: every 24 hours).
+When set up with credentials, the integration automatically downloads new data on a recurring schedule (default: every 24 hours). Restarting Home Assistant does not trigger an extra download.
 
 - **Initial setup**: downloads your full historical data based on the lookback period you chose
 - **Subsequent refreshes**: queries the HA recorder for the latest imported data point and fetches from there (with a 20-day overlap, because SoCal Gas fills in costs late), up to a maximum of 730 days. If HA was offline for a while, the next refresh automatically catches up.

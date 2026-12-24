@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
-from zoneinfo import ZoneInfo
+
+from .const import PACIFIC
 
 ESPI_NS = "http://naesb.org/espi"
 ATOM_NS = "http://www.w3.org/2005/Atom"
-_PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
 @dataclass
@@ -98,7 +98,7 @@ def _extract_readings(root: ET.Element, multiplier: int) -> list[GreenButtonRead
         # UTC counterpart, which would count that hour twice when merging.
         start = datetime.fromtimestamp(
             int(start_elem.text), tz=timezone.utc
-        ).replace(tzinfo=_PACIFIC).astimezone(timezone.utc)
+        ).replace(tzinfo=PACIFIC).astimezone(timezone.utc)
         duration = int(duration_elem.text) if duration_elem is not None and duration_elem.text else 3600
         raw_value = int(value_elem.text) if value_elem.text else 0
         raw_cost = int(cost_elem.text) if cost_elem is not None and cost_elem.text else 0
@@ -130,7 +130,7 @@ def _extract_summary(root: ET.Element, multiplier: int) -> GreenButtonSummary | 
         if start_elem is not None and start_elem.text:
             period_start = datetime.fromtimestamp(
                 int(start_elem.text), tz=timezone.utc
-            ).replace(tzinfo=_PACIFIC).astimezone(timezone.utc)
+            ).replace(tzinfo=PACIFIC).astimezone(timezone.utc)
         if dur_elem is not None and dur_elem.text:
             period_duration = int(dur_elem.text)
     return GreenButtonSummary(

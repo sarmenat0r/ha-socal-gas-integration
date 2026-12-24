@@ -1,5 +1,6 @@
 """Tests for the SoCal Gas API client."""
 import asyncio
+from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -106,3 +107,63 @@ class TestExceptions:
         """Test SoCalGasConnectionError."""
         err = SoCalGasConnectionError("timeout")
         assert str(err) == "timeout"
+
+
+class FakeResponse:
+    """One canned HTTP response."""
+
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def json(self):
+        return self._body
+
+    async def text(self):
+        return str(self._body)
+
+
+PRIVATE = {"BillAccount": "1408090780", "Name": "PAT EXAMPLE", "Address": "1 MAIN ST"}
+
+
+@pytest.mark.parametrize(
+    ("call", "status", "body"),
+    [
+        ("account", 200, [PRIVATE]),
+        ("account", 200, []),
+        ("meter", 200, {"GnnMeterMap": [PRIVATE]}),
+        ("meter", 200, {"GnnMeterMap": [], **PRIVATE}),
+        ("meter", 200, []),
+        ("download", 500, PRIVATE),
+    ],
+)
+def test_personal_details_stay_out_of_logs_and_errors(caplog, call, status, body):
+    """Responses are described by their structure, never by their contents."""
+    caplog.set_level("DEBUG")
+    session = MagicMock(closed=False)
+    session.post = MagicMock(return_value=FakeResponse(status, body))
+    api = SoCalGasAPI("test@email.com", "pw", session=session)
+    api._access_token = "token"
+    api._account_info = AccountInfo("0", "0", "0", "0")
+    now = datetime(2026, 1, 1)
+    error = ""
+    try:
+        asyncio.run(
+            {
+                "account": lambda: api._get_account_number_smartcmobile(session),
+                "meter": lambda: api._get_gnn_mapping(session, "0"),
+                "download": lambda: api.download_green_button(now, now),
+            }[call]()
+        )
+    except (SoCalGasAuthError, SoCalGasConnectionError) as err:
+        error = str(err)
+    shown = caplog.text + error
+    assert shown
+    for secret in PRIVATE.values():
+        assert secret not in shown

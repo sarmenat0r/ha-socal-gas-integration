@@ -24,6 +24,15 @@ SMARTCMOBILE_HEADERS = {
 }
 
 
+def _outline(data: object) -> str:
+    """Describe a response by its field names, leaving out personal details."""
+    if isinstance(data, dict):
+        return "{" + ", ".join(sorted(map(str, data))) + "}"
+    if isinstance(data, list):
+        return f"{len(data)} x {_outline(data[0])}" if data else "empty list"
+    return type(data).__name__
+
+
 class SoCalGasAuthError(Exception):
     """Raised when authentication fails."""
 
@@ -137,7 +146,9 @@ class SoCalGasAPI:
                 )
                 if resp.status == 200:
                     data = await resp.json()
-                    _LOGGER.debug("SmartCMobile account list response: %s", data)
+                    _LOGGER.debug(
+                        "SmartCMobile account list response: %s", _outline(data)
+                    )
                     # Response is a list of account objects
                     accounts = data if isinstance(data, list) else data.get(
                         "billAccounts", data.get("accounts", [])
@@ -183,7 +194,7 @@ class SoCalGasAPI:
                         f"GNN mapping failed with status {resp.status}"
                     )
                 data = await resp.json()
-                _LOGGER.debug("GNN mapping response: %s", data)
+                _LOGGER.debug("GNN mapping response: %s", _outline(data))
 
                 # Parse the response - structure may vary
                 if isinstance(data, dict) and "GnnMeterMap" in data:
@@ -193,7 +204,7 @@ class SoCalGasAPI:
                         mapping = meter_list[0]
                     else:
                         raise SoCalGasConnectionError(
-                            f"Empty GnnMeterMap in response: {data}"
+                            f"Empty GnnMeterMap in response: {_outline(data)}"
                         )
                 elif isinstance(data, list) and data:
                     mapping = data[0]
@@ -201,7 +212,7 @@ class SoCalGasAPI:
                     mapping = data
                 else:
                     raise SoCalGasConnectionError(
-                        f"Unexpected GNN mapping response: {data}"
+                        f"Unexpected GNN mapping response: {_outline(data)}"
                     )
 
                 gnn_id = str(
@@ -278,9 +289,8 @@ class SoCalGasAPI:
                 if resp.status == 401:
                     raise SoCalGasAuthError("AccessToken expired")
                 if resp.status != 200:
-                    text = await resp.text()
                     raise SoCalGasConnectionError(
-                        f"Green Button download failed ({resp.status}): {text}"
+                        f"Green Button download failed ({resp.status})"
                     )
                 return await resp.read()
         except aiohttp.ClientError as err:

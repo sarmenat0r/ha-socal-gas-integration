@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 
 from .const import CONF_BROWSERLESS_URL, CONF_USERNAME, DEFAULT_BROWSERLESS_URL, DOMAIN
 
@@ -43,9 +44,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # A login plus a long import can take minutes, so neither the config
         # flow nor HA startup may wait for it. Cancelled if the entry unloads.
-        entry.async_create_background_task(
-            hass, coordinator.async_refresh(), f"{DOMAIN}_first_refresh"
-        )
+        def start_refresh(_now=None) -> None:
+            entry.async_create_background_task(
+                hass, coordinator.async_refresh(), f"{DOMAIN}_first_refresh"
+            )
+
+        # Restarting HA is no reason to log in again before the next refresh
+        # is due.
+        if wait := coordinator.time_until_due():
+            entry.async_on_unload(
+                async_call_later(hass, wait, callback(start_refresh))
+            )
+        else:
+            start_refresh()
 
     return True
 
