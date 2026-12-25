@@ -21,11 +21,14 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 FIRST_CHECK = timedelta(seconds=45)
-INTERVAL = timedelta(minutes=10)
-JITTER_SECONDS = 60
+# The site seems to end a session after 10 minutes without contact (its own pages
+# refresh every 9), so this leaves time to retry a failed check.
+INTERVAL = timedelta(minutes=5)
+JITTER_SECONDS = 30
 # A session that seems to have ended gets one more chance
 RECHECK = timedelta(minutes=2)
-# While the site is down or limiting requests: 10, 20, 40, then 60 minutes
+# While the site is down or limiting requests: 1, 2, 4 and so on to 60 minutes
+FIRST_RETRY = timedelta(minutes=1)
 MAX_BACKOFF = timedelta(minutes=60)
 WARN_AFTER_FAILURES = 6
 # How often the time of the last good check is written to disk
@@ -108,7 +111,7 @@ class SessionKeepAlive:
                 self._failures,
                 check.detail,
             )
-        return min(INTERVAL * 2 ** (self._failures - 1), MAX_BACKOFF)
+        return min(FIRST_RETRY * 2 ** min(self._failures - 1, 6), MAX_BACKOFF)
 
     def _record_success(self) -> None:
         now = dt_util.utcnow()

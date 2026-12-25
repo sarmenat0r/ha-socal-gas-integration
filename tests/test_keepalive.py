@@ -45,6 +45,30 @@ async def test_session_is_refreshed_regularly(ha, running, freezer):
     assert api.logins == 1
 
 
+async def test_checks_stay_well_inside_the_idle_limit(ha, running, freezer):
+    """SoCal Gas ends a session after about 10 minutes without contact."""
+    api, _ = await running()
+    await pass_time(ha, freezer, minutes=1)
+    for _ in range(20):
+        checks = len(api.refreshed_with)
+        await pass_time(ha, freezer, minutes=4, seconds=25)
+        assert len(api.refreshed_with) == checks
+        await pass_time(ha, freezer, minutes=1, seconds=10)
+        assert len(api.refreshed_with) == checks + 1
+
+
+async def test_failed_check_is_retried_before_the_idle_limit(ha, running, freezer):
+    api, _ = await running()
+    await pass_time(ha, freezer, minutes=1)
+    api.session_state = SessionState.UNKNOWN
+    await pass_time(ha, freezer, minutes=5, seconds=35)
+    checks = len(api.refreshed_with)
+    # Two more tries within 9 minutes of the last good check
+    await pass_time(ha, freezer, minutes=1, seconds=1)
+    await pass_time(ha, freezer, minutes=2, seconds=1)
+    assert len(api.refreshed_with) == checks + 2
+
+
 async def test_session_is_refreshed_after_a_restart_with_no_update_due(
     ha, running, freezer
 ):
@@ -128,11 +152,12 @@ async def test_outage_slows_the_checks_down(ha, running, freezer, caplog):
     api, _ = await running()
     api.session_state = SessionState.UNKNOWN
     await pass_time(ha, freezer, minutes=1)
-    for minutes in (10, 20, 40, 60, 60):
+    # The sixth failure in a row, after about half an hour, is worth a warning.
+    for failures, minutes in enumerate((1, 2, 4, 8, 16, 32, 60, 60), start=1):
         checks = len(api.refreshed_with)
         await pass_time(ha, freezer, minutes=minutes, seconds=-5)
         assert len(api.refreshed_with) == checks
-        assert "Could not keep" not in caplog.text
+        assert caplog.text.count("Could not keep") == (failures >= 6)
         await pass_time(ha, freezer, seconds=6)
         assert len(api.refreshed_with) == checks + 1
     assert caplog.text.count("Could not keep") == 1
